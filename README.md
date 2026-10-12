@@ -26,7 +26,7 @@ the part that is protocol.
 
 ```
 shed.py        the CLI and the hook entry points — stdlib only, Python 3.9+
-test_shed.py   ~280 checks, no credentials: python3 test_shed.py (the draft-seat
+test_shed.py   ~310 checks, no credentials: python3 test_shed.py (the draft-seat
                checks bind 127.0.0.1; a sandbox that forbids it fails them by name)
 schemas/       the protocol's file formats — eight JSON Schemas + fixtures
 ```
@@ -49,7 +49,10 @@ the drafts, the metrics and the private layer — only the finalized shared
 archive is worth sharing. When `shed.py` lives
 in the same checkout as the target, the hook addresses it as
 `$CLAUDE_PROJECT_DIR/<relative path>`, so it survives worktrees, clones, and
-other machines. If a richer archive for the session already exists at
+other machines. The hooks root their files there too — `$CLAUDE_PROJECT_DIR`
+first, the payload's cwd only when the harness sets none: in a linked
+worktree the cwd is the repo root, not the project directory that holds
+`handoff/`. If a richer archive for the session already exists at
 `SessionEnd` (a `/handoff` skill, a human), shed stands down rather than
 writing a second one.
 
@@ -102,9 +105,12 @@ python3 shed.py declare "port the parser to the new tokenizer" \
 
 One sentence of what this session means to do, and — when "done" is
 honestly a command — that command as a discharge test. It lands in the
-session's draft as `intent` (`schemas/intent.json`), the `Stop` hook carries it,
-and the page other sessions see shows it as `declared: …` while the session
-is live. Re-declaring keeps the earlier statement under `superseded` with a
+session's draft as `intent` (`schemas/intent.json`), the `Stop` hook
+carries it, and the page other sessions see shows it as `declared: …` while
+the session is live. Run from a linked git worktree, it still writes the
+main checkout's draft — the one the hooks read. `declare --check` reads the
+declaration back now without writing (MET / UNMET / UNARMED / ERROR /
+ABSENT). Re-declaring keeps the earlier statement under `superseded` with a
 `--reason`; nothing is overwritten.
 
 At finalize the declaration is **read back**:
@@ -185,6 +191,13 @@ day, on any machine, whatever its local zone.
   names the ones that hold as ready to flip — and flips nothing.
 - **The hooks never sweep.** Orient already hides what decayed; sweep makes the
   files say so, and that is a person's (or a session's) call to make.
+- **A scheduler may, through the library.** `sweep_candidates(root)` is the
+  predicate behind `sweep` (due / held / live, plus `clock_ok`) and
+  `flip_text(text, to, note)` the flip as pure bytes, so a scheduler that
+  publishes rather than edits a checkout runs the same vent. It must refuse
+  when `clock_ok` is false: a git read that failed leaves only `created` dates,
+  and every old brief reads as due. The repo shed came from runs it hourly
+  this way, in place of its own older expire-and-flip tool.
 
 ## Proof: a number shows how it was read
 
@@ -373,7 +386,7 @@ it is becomes a question the moment a second party arrives.
 ## Verify
 
 ```sh
-python3 test_shed.py                      # ~280 checks
+python3 test_shed.py                      # ~310 checks
 python3 shed.py orient --root /path/to/your/repo   # the page, ~0.25s
 python3 shed.py sweep --root /path/to/your/repo    # dry run: what decayed, what is held
 python3 shed.py check record handoff/sessions/<ended>__<sid8>.json   # form check
