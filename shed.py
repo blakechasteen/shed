@@ -11,8 +11,9 @@ Six verbs make up the protocol: orient, declare, handoff, woosh, sweep, proof.
   orient    read the last handoff + git state (+ open briefs if any) -> one page
   declare   one sentence of what this session means to do, before it touches
             files, with an optional discharge test. Read back at finalize:
-            MET is a progress line; UNMET / UNARMED / ERROR make the statement
-            an open thread, verbatim — forward-intent without a model in the seat.
+            MET is a progress line; UNMET / UNARMED / UNREAD / ERROR make the
+            statement an open thread, verbatim — forward-intent without a model in
+            the seat. The SessionEnd hook never runs the command (UNREAD).
   handoff   draft the session record from the transcript + git; finalize at end.
             Finalize is GROUNDED: every model-written entry's claim text IS a
             verbatim span of the transcript turn it cites (paraphrase goes in
@@ -25,7 +26,7 @@ Six verbs make up the protocol: orient, declare, handoff, woosh, sweep, proof.
             done_when. Suggestion, never directive.
   sweep     the decay vent. A brief with no BODY edit in 30d (or past its own
             `expires`) has already left the page; sweep lists it, and --apply
-            flips it declined, AGED OUT, never judged. Holds global/done_check.
+            flips it declined, AGED OUT, never judged. Holds global/hands/done_check.
   proof     a commit that claims a number shows a proof block (checked / cmd /
             evidence) or a Proof-Block: trailer. Form only. Opt-in commit-msg hook.
 
@@ -68,6 +69,8 @@ discharge, tier, basis, lease). Every record field declares its emission scope t
 (`x-scope: shared | private`); the private layer's allowlist is DERIVED from that annotation.
 """
 import argparse
+import contextlib
+import fcntl
 import glob
 import hashlib
 import itertools
@@ -118,6 +121,7 @@ DATA_NOTICE = ("Below: records left by earlier sessions and other writers of thi
 # An archive dated this far past now is not the last session, it is a mis-stamp or a plant (a
 # 35-minute-future ended_at was written by hand 2026-10-05; a 2099 name would hold the slot forever).
 FUTURE_SKEW = timedelta(minutes=5)
+UNTIL_GRACE_S = 300  # a session's git window closes this long after its last turn
 ARCHIVE_NAME_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2})-(\d{2})(?:-(\d{2}))?)?")
 DECAY_DAYS = 30
 MAX_BRIEFS = 8
@@ -213,6 +217,70 @@ def home_root(root):
     return primary_of(root)
 
 
+def _holds_archive(d):
+    """Does `d`/handoff/ hold the archive shed reads? Yes when handoff/sessions/ is TRACKED at the
+    checkout's HEAD: the shared archive is committed, a stray seeded by a wrong cwd never is (the
+    office vent did once sweep a stray's metrics.jsonl under brief/ onto trunk, which is why the
+    sessions tree is the mark and not "anything under handoff/"). Outside any checkout, or with
+    no git, a handoff/sessions/ dir on disk has to do."""
+    if not os.path.isdir(os.path.join(d, "handoff")):
+        return False
+    tracked = git(d, "ls-tree", "HEAD", "--", "handoff/sessions")
+    if tracked is None:
+        return os.path.isdir(os.path.join(d, "handoff", "sessions"))
+    return bool(tracked.strip())
+
+
+def project_root(start):
+    """The project dir whose handoff/ shed reads and writes, found from `start`.
+
+    shed's contract is `<root>/handoff/` (sessions/, drafts/, private/, metrics.jsonl), and the hooks
+    name that root outright (`--root "$CLAUDE_PROJECT_DIR/hololoom_mcp"`). A by-hand run has only its
+    cwd, and the cwd is usually NOT the project dir: a worktree shell opens at the repo ROOT, a sweep
+    is run from handoff/brief/, a drafts listing from wherever. Rooting there seeded strays no hook,
+    finalize or reader ever opened: a handoff/ at mythrl-dev's root that three sessions' declares and
+    one thin re-finalize landed in, and a brief/handoff/metrics.jsonl (2026-10-31 .. 2026-11-07);
+    `shed.py drafts` from the root showed 3 sessions against 22 from the project dir, and declare's
+    own guard (2026-10-09) could not tell, because the stray's handoff/ existed.
+
+    The one rule: a dir qualifies when its handoff/sessions/ is tracked in this checkout
+    (_holds_archive). Searched in order: `start` itself; its ancestors up to the checkout's top,
+    nearest first; its direct children that belong to the same checkout (the project dir under a
+    repo root — a nested checkout's handoff/ is someone else's archive). Nothing qualifies →
+    `start`, unchanged, so a fresh repo adopting shed is rooted where it is told. A rerooting is
+    said once, on stderr."""
+    start = os.path.abspath(start)
+    if _holds_archive(start):
+        return start
+    found = None
+    top, _ = _checkout_of(start)
+    cur = start
+    while found is None:
+        parent = os.path.dirname(cur)
+        if cur == top or parent == cur:
+            break
+        cur = parent
+        if _holds_archive(cur):
+            found = cur
+    if found is None:
+        try:
+            kids = sorted(os.listdir(start))
+        except OSError:
+            kids = []
+        for k in kids:
+            d = os.path.join(start, k)
+            if k.startswith(".") or not os.path.isdir(d) or _checkout_of(d)[0] != top:
+                continue
+            if _holds_archive(d):
+                found = d
+                break
+    if found is None:
+        return start
+    print("shed: rooted at {} (its handoff/ is the archive; {} is not the project dir)".format(found, start),
+          file=sys.stderr)
+    return found
+
+
 def sid8_from(explicit=None, payload=None):
     for cand in (explicit, (payload or {}).get("session_id"), os.environ.get("CLAUDE_CODE_SESSION_ID")):
         if cand:
@@ -240,13 +308,50 @@ def load_json(path):
         return None
 
 
+def replace_text(path, text):
+    """Write text to path through a temp file of this process's own, then an atomic rename.
+
+    The temp name carries the pid. One temp name shared by every writer of a record (path + ".tmp",
+    until 2026-11-24) let two writers fill the same file: a rename then failed, or the record was left
+    unreadable (handoff/ many-writers probe, 2026-11-24). Dot-prefixed so a glob over the directory
+    never lists one; removed when the write fails. Bytes as given — no newline translation."""
+    d, base = os.path.split(path)
+    tmp = os.path.join(d, ".shed-tmp.{}.{}".format(os.getpid(), base))
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+@contextlib.contextmanager
+def record_lock(path):
+    """Hold the exclusive flock of the record's directory (`<dir>/.shed.lock`) across a read -> change
+    -> write, so a second writer reads only after the first has written. Without it two `sweep --flip`
+    on one brief both read the old text and the later rename drops the earlier flip. One lock per
+    directory, not per record: a hold lasts milliseconds, and a sidecar per record would leave a
+    hidden file behind for every brief ever flipped. Not re-entrant: never nest two in one process.
+    Guards writers that take it — an editor writing the file directly does not."""
+    d = os.path.dirname(path) or "."
+    fd = os.open(os.path.join(d, ".shed.lock"), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def write_json(path, obj):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    os.replace(tmp, path)
+    replace_text(path, json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
 
 
 def metric(root, event, **fields):
@@ -334,14 +439,27 @@ def last_archive(root, now=None):
     otherwise be read as the last session (seen 2026-09-25, sid8 a45f7b63). An archive dated in
     the future — by its name (a day of slack for the offset the key ignores) or by its ended_at — is
     skipped, or one bad stamp would be "Last session" for every orient until the clock passed it."""
+    for d in dated_archives(root, now):
+        return d
+    return None
+
+
+def dated_archives(root, now=None, sid8=None, limit=None):
+    """Finalized archives, newest first, each loaded with its private layer; the screens are
+    last_archive's. `sid8` keeps only that session's archives and `limit` the newest N — both by
+    filename, before any file is opened."""
     now = now or utcnow()
     dated = []
     for f in glob.glob(os.path.join(paths(root)["sessions"], "*.json")):
         name = os.path.basename(f)
         t = archive_name_time(name) if "__" in name else None
-        if t is not None and t <= now + timedelta(days=1):
-            dated.append((t, name, f))
-    for _, _, f in sorted(dated, reverse=True):
+        if t is None or t > now + timedelta(days=1):
+            continue
+        if sid8 and name[:-5].rsplit("__", 1)[-1] != sid8:
+            continue
+        dated.append((t, name, f))
+    dated.sort(reverse=True)
+    for _, _, f in dated[:limit] if limit else dated:
         d = load_json(f)
         if isinstance(d, dict):
             ended = parse_iso(d.get("ended_at"))
@@ -357,8 +475,32 @@ def last_archive(root, now=None):
                 for k in PRIVATE_FIELDS:
                     if priv.get(k) and not d.get(k):
                         d[k] = priv[k]
-            return d
-    return None
+            yield d
+
+
+# How many of the newest archives orient opens looking for this branch's record: about two weeks at
+# October 2026's pace (~20 a day). A count, not an age, so the bound is a cost and never a clock.
+CONTINUATION_SCAN = 300
+
+
+def continuation_archive(root, sid8, now=None, branch_dir=None):
+    """The newest archive this session continues, and why: the same sid8 (a --resume, a compact, a
+    clear — the earlier segment was finalized under this id), else the same NON-trunk branch (a worktree
+    picked back up). (None, None) when neither holds — most sessions, which are not continuations. Both
+    signals are mechanical; topic-word overlap waits on D3's keyword baseline. The branch is read in
+    `branch_dir` (session_dir), the archives in root."""
+    now = now or utcnow()
+    branch = current_branch(branch_dir or root)
+    if branch and is_trunk_branch(root, branch):
+        branch = None
+    if sid8 and sid8 != "nosid":
+        for d in dated_archives(root, now, sid8=sid8[:8]):
+            return d, "same session " + sid8[:8]
+    if branch:
+        for d in dated_archives(root, now, limit=CONTINUATION_SCAN):
+            if d.get("branch") == branch:
+                return d, "same branch " + branch
+    return None, None
 
 
 def drafts(root, exclude_sid8=None):
@@ -371,10 +513,14 @@ def drafts(root, exclude_sid8=None):
     return out
 
 
-def superseding_archive(root, sid8, started):
+def superseding_archive(root, sid8, started, last=None):
     """A richer archive (a /handoff skill, a human) that ended at or after this draft started.
     finalize stands down on it, so a draft it covers will never be finalized — orient must not
     advertise that draft as unfinalized either. One predicate, both callers.
+    A shed archive is not richer, but it supersedes when it already reaches `last` (the transcript's
+    last turn): there is nothing new to record. Without this a SessionEnd that fires again on a
+    reopened session with no new turns re-finalized it over its own archive, same filename, the git
+    window grown to "now" and the declared intent gone (11 archives in one second, 2026-10-27T23:11Z).
     Disk first, then trunk: a shared checkout lags what was published by pushing a sha.
     Returns a label naming the archive (a root-relative path, or <trunk>:<path>), else None."""
     if not started:
@@ -384,7 +530,9 @@ def superseding_archive(root, sid8, started):
                for f in glob.glob(os.path.join(sessions, "*__{}.json".format(sid8))))
     for label, d in itertools.chain(on_disk, trunk_archives(root, sessions, sid8)):
         ended = parse_iso(d.get("ended_at"))
-        if ended and ended >= started and d.get("source") != "shed":
+        if not ended or ended < started:
+            continue
+        if d.get("source") != "shed" or (last and ended >= last):
             return label
     return None
 
@@ -656,67 +804,195 @@ def stack_lines(root, now):
     return L
 
 
-def orient_lines(root, sid8):
+# Budgets. The ceiling is a contract, not a cap: fixed sections, each bounded, forward-looking before
+# backward-looking, so that with every budget full the page still fits under MAX_LINES_DEFAULT and the
+# ceiling only ever reaches what no budget bounds. Before this (232 orients to 2026-10-10 on the real tree):
+# median 39 lines, max 40, the tail cut on every one — and the tail was the open briefs, the page's only
+# forward-looking block, under 22 lines of other sessions' drafts whose tldr read "Confirmed, thanks."
+# (hololoom_mcp/docs/orient_rebuild_preplanning_2026-10.md §2.2; D4 ruled 2026-10-12).
+MAX_LIVE_DECLARED = 4
+MAX_THREADS = 4
+MAX_WATCH_OUTS = 4
+MAX_COMMITS = 4
+
+
+def shed_ref(root):
+    """How a page line names this file from <root>: relative when it lives under root, else absolute. A page
+    line is a command someone pastes, and ../shed/shed.py means nothing from another directory."""
+    me = os.path.abspath(__file__)
+    rel = os.path.relpath(me, root)
+    return me if rel.startswith("..") else rel
+
+
+def harness_roster():
+    """The sid8s of the sessions the Claude Code harness lists as live on THIS host: one
+    ~/.claude/sessions/<pid>.json per running process (CLAUDE_SESSIONS_DIR overrides — the same files
+    hololoom_mcp/tools/fleet_address.py reads). {sid8, skipped}, or None when nothing read: whoever asks
+    from a session is itself on the roster, so an empty read is a failed read, never an empty fleet, and
+    None never becomes a negative claim about any draft."""
+    d = os.environ.get("CLAUDE_SESSIONS_DIR") or os.path.join(os.path.expanduser("~"), ".claude", "sessions")
+    try:
+        files = glob.glob(os.path.join(d, "*.json"))
+    except OSError:
+        return None
+    sid8s, skipped = set(), 0
+    for f in files:
+        j = load_json(f)
+        sid = j.get("sessionId") if isinstance(j, dict) else None
+        if isinstance(sid, str) and len(sid) >= 8:
+            sid8s.add(sid[:8])
+        else:
+            skipped += 1
+    if not sid8s:
+        return None
+    return {"sid8": sid8s, "skipped": skipped}
+
+
+def declared_of(d):
+    """A record's declaration as one line, or '' — the one thing another session most needs to know."""
+    i = d.get("intent") if isinstance(d, dict) else None
+    return one_line(i["statement"]) if isinstance(i, dict) and i.get("statement") else ""
+
+
+def draft_label(d):
+    """One line for a draft: the human's first sentence (authored, stable) before the model's last (tldr,
+    which reads "Confirmed, thanks." for most sessions)."""
+    return one_line(d.get("human_first") or d.get("session_topic") or d.get("tldr") or "(empty)")
+
+
+def draft_split(root, sid8):
+    """Every other session's draft, binned the way the page counts them. `live`: its sid8 is on the harness
+    roster (a fleet fact — who is working now). `gone`: a clean roster read lacks it (a finalize job — its
+    SessionEnd never ran). `unknown`: no clean read, so neither claim. `superseded`: an archive already
+    covers it (finalize stands down on it, so the page does not advertise it either)."""
+    roster = harness_roster()
+    out = {"live": [], "gone": [], "unknown": [], "superseded": 0, "roster": roster}
+    for d in drafts(root, exclude_sid8=sid8):
+        if superseding_archive(root, d.get("sid8", "?"), parse_iso(d.get("started_at"))):
+            out["superseded"] += 1
+            continue
+        if roster is None:
+            out["unknown"].append(d)
+        elif d.get("sid8") in roster["sid8"]:
+            out["live"].append(d)
+        elif roster["skipped"]:
+            out["unknown"].append(d)
+        else:
+            out["gone"].append(d)
+    return out
+
+
+def _n(count, noun):
+    return "{} {}{}".format(count, noun, "" if count == 1 else "s")
+
+
+def orient_lines(root, sid8, facts=None, branch_dir=None):
+    """The page, in the order the ceiling must respect: header and notices; who is working now (the
+    un-askable fact); what is owed (stacks); the last session, budgeted; open briefs (forward-looking);
+    commits since (backward-looking, so last); one line of counts. `facts`, when given, is filled with
+    the numbers the orient metric records."""
     now = utcnow()
     name = os.path.basename(os.path.abspath(root))
-    branch = git(root, "rev-parse", "--abbrev-ref", "HEAD") or "?"
-    sha = git(root, "rev-parse", "--short", "HEAD") or "?"
-    status = git(root, "status", "--porcelain")
+    here = branch_dir or root  # the header describes the session's checkout, not the hook root
+    branch = git(here, "rev-parse", "--abbrev-ref", "HEAD") or "?"
+    sha = git(here, "rev-parse", "--short", "HEAD") or "?"
+    status = git(here, "status", "--porcelain")
     dirty = len([l for l in (status or "").splitlines() if l.strip()])
     L = ["# orient — {} @ {} {} ({} uncommitted)".format(name, one_line(branch), sha, dirty), RECORDED_NOTICE,
          DATA_NOTICE]
     o = one_line
+    ref = shed_ref(root)
+    facts = facts if facts is not None else {}
 
+    # Working now. A live peer's declaration is the one thing another session most needs to know, so the
+    # declared ones are named under a budget; the rest are a count. A peer's presence is the presence
+    # hook's to show, and `drafts` lists everything the counts hide.
+    split = draft_split(root, sid8)
+    live = split["live"]
+    live_declared = [d for d in live if declared_of(d)]
+    facts.update(drafts_live=len(live), drafts_gone=len(split["gone"]), drafts_unknown=len(split["unknown"]),
+                 drafts_superseded=split["superseded"])
+    if live:
+        shown = live_declared[:MAX_LIVE_DECLARED]
+        more = len(live_declared) - len(shown)
+        L.append("Working now: {} with a draft, {} declared{}".format(
+            _n(len(live), "other live session"), len(live_declared),
+            " ({} more — python3 {} drafts --live)".format(more, ref) if more else ""))
+        for d in shown:
+            L.append("  - {} declared: {}".format(o(d.get("sid8", "?")), declared_of(d)))
+
+    # Stacks are named, not bound to a session: what is owed to whoever sits down next.
+    L.extend(stack_lines(root, now))
+
+    # The last session, and the one this session continues. D8 (ruled 2026-10-13): a record's threads and
+    # watch-outs are for the session that picks its work back up, so they print in full only for a
+    # continuation (same sid8, or the same non-trunk branch). Every other session gets the newest record
+    # as one line, its tldr and its counts — nothing hidden, the archive path is the pointer.
     last = last_archive(root, now)
+    cont, why = continuation_archive(root, sid8, now, branch_dir)
     since = None
-    if last:
-        ended = parse_iso(last.get("ended_at"))
+
+    def header(label, rec):
+        ended = parse_iso(rec.get("ended_at"))
         age = "{}d ago".format((now - ended).days) if ended else "date unknown"
-        L.append("Last session: {} ended {} ({})".format(o(last.get("sid8", "?")), o(last.get("ended_at", "?")), age))
+        where = o(os.path.relpath(rec["_path"], root)) if rec.get("_path") else "?"
+        return "{}: {} ended {} ({}) — {}".format(label, o(rec.get("sid8", "?")), o(rec.get("ended_at", "?")), age, where)
+
+    if last and (cont is None or cont.get("_path") != last.get("_path")):
+        L.append(header("Last session", last))
+        # Beside a continuation the newer record is a bare pointer — header and archive path, no tldr or
+        # counts: the page's worst case (a continuation that is not the newest record, every budget full)
+        # must still fit the ceiling, and the record this session picks back up is the one it needs.
+        if cont is None:
+            if last.get("tldr"):
+                L.append("  tldr: " + o(last["tldr"]))
+            n_ot, n_wo = len(last.get("open_threads") or []), len(last.get("watch_outs") or [])
+            if n_ot or n_wo:
+                L.append("  not continued here: {}, {} in the archive".format(_n(n_ot, "open thread"), _n(n_wo, "watch out")))
+    if cont is not None:
+        L.append(header("Continuing ({})".format(why), cont))
         # The human's own words frame the synthesis, never the other way round: verbatim, before tldr.
-        if last.get("human_first"):
-            L.append("  human first: " + o(last["human_first"]))
-        if last.get("human_last") and last["human_last"] != last.get("human_first"):
-            L.append("  human last: " + o(last["human_last"]))
-        if last.get("tldr"):
-            L.append("  tldr: " + o(last["tldr"]))
-        if isinstance(last.get("intent"), dict) and last["intent"].get("statement"):
-            L.append("  declared: " + o(last["intent"]["statement"]))
-        ots = last.get("open_threads") or []
+        if cont.get("human_first"):
+            L.append("  human first: " + o(cont["human_first"]))
+        if cont.get("human_last") and cont["human_last"] != cont.get("human_first"):
+            L.append("  human last: " + o(cont["human_last"]))
+        if cont.get("tldr"):
+            L.append("  tldr: " + o(cont["tldr"]))
+        if declared_of(cont):
+            L.append("  declared: " + declared_of(cont))
+        ots = cont.get("open_threads") or []
         if ots:
-            L.append("  open threads:")
-            for t in ots:
+            shown = ots[:MAX_THREADS]
+            L.append("  open threads{}:".format(" ({} of {})".format(len(shown), len(ots)) if len(ots) > len(shown) else ""))
+            for t in shown:
                 if isinstance(t, dict):
                     L.append("    - {} -> {}{}".format(o(t.get("thread") or t.get("text", "?")), o(t.get("next_step", "?")), o(tier_mark(t))))
                 else:
                     L.append("    - {}".format(o(t)))
-        wos = last.get("watch_outs") or []
+        wos = cont.get("watch_outs") or []
         if wos:
-            L.append("  watch outs:")
-            for w in wos:
+            shown = wos[:MAX_WATCH_OUTS]
+            L.append("  watch outs{}:".format(" ({} of {})".format(len(shown), len(wos)) if len(wos) > len(shown) else ""))
+            for w in shown:
                 L.append("    - {}{}".format(o(w.get("text", "?") if isinstance(w, dict) else w), o(tier_mark(w))))
-        since = ended
+    if last:
+        since = parse_iso(last.get("ended_at"))
     else:
         L.append("No handoff yet — this is the first recorded session in this repo.")
+    facts.update(continuation=why or "none")
 
-    # Stacks are named, not bound to a session, so they print whether or not there is a last
-    # session — and early, because the --max-lines ceiling cuts from the tail.
-    L.extend(stack_lines(root, now))
+    # Open briefs before commits: the briefs are the page's only forward-looking block and the ceiling cuts
+    # from the tail, so no backward-looking block may stand between them and the top.
+    briefs, total, decayed = open_briefs(root, now)
+    facts.update(briefs_shown=len(briefs), briefs_live=total, briefs_decayed=decayed)
+    if briefs:
+        vent = "; {} decayed, not shown — `shed.py sweep` lists them".format(decayed) if decayed else ""
+        L.append("Open briefs (status open, body edited within {}d; {} of {}, newest first{}):".format(
+            DECAY_DAYS, len(briefs), total, vent))
+        for b in briefs:
+            L.append("  - {} ({}) {}".format(o(b["title"])[:90], o(b["created"]), o(b["path"])))
 
-    superseded = 0
-    for d in drafts(root, exclude_sid8=sid8):
-        if superseding_archive(root, d.get("sid8", "?"), parse_iso(d.get("started_at"))):
-            superseded += 1  # its SessionEnd never ran to delete it; the archive is the record
-            continue
-        L.append("Unfinalized draft from {} (started {}): {}".format(
-            o(d.get("sid8", "?")), o(d.get("started_at", "?")), o(d.get("tldr") or d.get("session_topic") or "(empty)")))
-        # A live declaration is the one thing another session most needs to know: what is being worked.
-        if isinstance(d.get("intent"), dict) and d["intent"].get("statement"):
-            L.append("  declared: " + o(d["intent"]["statement"]))
-    if superseded:
-        L.append("({} stale draft{} hidden: already archived by /handoff)".format(superseded, "" if superseded == 1 else "s"))
-
-    log_args = ["log", "--format=%h %s", "-n", "8"]
+    log_args = ["log", "--format=%h %s", "-n", str(MAX_COMMITS)]
     if since:
         log_args.append("--since=" + iso(since))
     commits = (git(root, *log_args) or "").splitlines()
@@ -725,28 +1001,32 @@ def orient_lines(root, sid8):
         for c in commits:
             L.append("  " + o(c))
 
-    briefs, total, decayed = open_briefs(root, now)
-    if briefs:
-        vent = "; {} decayed, not shown — `shed.py sweep` lists them".format(decayed) if decayed else ""
-        L.append("Open briefs (status open, body edited within {}d; {} of {}, newest first{}):".format(
-            DECAY_DAYS, len(briefs), total, vent))
-        for b in briefs:
-            L.append("  - {} ({}) {}".format(o(b["title"])[:90], o(b["created"]), o(b["path"])))
+    # The counts, last: finalize jobs and what was hidden, with the command that lists them. Never a claim
+    # the roster cannot back — an unread roster leaves drafts unsorted, not gone.
+    parts = []
+    if split["gone"]:
+        gd = sum(1 for d in split["gone"] if declared_of(d))
+        parts.append("{} from sessions no longer live{} — finalize jobs".format(
+            len(split["gone"]), " ({} declared)".format(gd) if gd else ""))
+    if split["unknown"]:
+        parts.append("{} unsorted (harness roster unread)".format(len(split["unknown"])))
+    if split["superseded"]:
+        parts.append("{} already archived by /handoff, hidden".format(split["superseded"]))
+    if parts:
+        L.append("Drafts: {} — python3 {} drafts lists them".format("; ".join(parts), ref))
     return L
 
 
 def declare_hint(root, sid8):
-    me = os.path.abspath(__file__)
-    rel = os.path.relpath(me, root)
-    ref = me if rel.startswith("..") else rel
     return ('Before editing, declare what this session will do: python3 {} declare "<one sentence>" --sid8 {} '
-            '[--cmd "<exits 0 when done>" --expires YYYY-MM-DD] — the handoff reads it back.').format(ref, sid8)
+            '[--cmd "<exits 0 when done>" --expires YYYY-MM-DD] — the handoff reads it back.').format(shed_ref(root), sid8)
 
 
 def cmd_orient(args, payload=None):
     root = args.root
     sid8 = sid8_from(args.sid8, payload)
-    lines = orient_lines(root, sid8)
+    facts = {}
+    lines = orient_lines(root, sid8, facts, branch_dir=session_checkout(root, payload))
     if getattr(args, "declare_hint", False):
         # The page is the only instruction a fresh repo carries (no CLAUDE.md prose), so it has to say HOW to
         # declare, or no session ever does (first run on athena, 2026-09-30). Under the notice, so the ceiling
@@ -757,8 +1037,37 @@ def cmd_orient(args, payload=None):
         hidden = len(lines) - (cap - 1)
         lines = lines[: cap - 1] + ["… +{} lines hidden by the ceiling (shed.py orient --max-lines 0 for all)".format(hidden)]
     page = "\n".join(lines)
-    metric(root, "orient", sid8=sid8, lines=len(lines), chars=len(page), est_tokens=len(page) // 4)
+    metric(root, "orient", sid8=sid8, lines=len(lines), chars=len(page), est_tokens=len(page) // 4, **facts)
     print(page)
+    return 0
+
+
+def cmd_drafts(args, payload=None):
+    """The list behind the page's counts: every other session's draft, live / gone / unsorted, each labelled
+    by the human's first sentence, with its declaration. Read-only."""
+    root = args.root
+    sid8 = sid8_from(args.sid8, payload)
+    split = draft_split(root, sid8)
+    want = [b for b in ("live", "gone", "unknown") if getattr(args, b, False)] or ["live", "gone", "unknown"]
+    titles = {"live": "live (on the harness roster)", "gone": "gone (finalize jobs: their SessionEnd never ran)",
+              "unknown": "unsorted (the harness roster could not be read)"}
+    o = one_line
+    printed = False
+    for b in want:
+        rows = sorted(split[b], key=lambda d: str(d.get("started_at") or ""))
+        if not rows:
+            continue
+        printed = True
+        print("{}: {}".format(titles[b], len(rows)))
+        for d in rows:
+            print("  {} (started {}): {}".format(o(d.get("sid8", "?")), o(d.get("started_at", "?")), draft_label(d)))
+            if declared_of(d):
+                print("    declared: " + declared_of(d))
+    if split["superseded"]:
+        printed = True
+        print("hidden: {} already archived by /handoff".format(split["superseded"]))
+    if not printed:
+        print("no drafts from other sessions")
     return 0
 
 
@@ -973,18 +1282,117 @@ def run_discharge(test, cwd, timeout=DISCHARGE_TIMEOUT):
     return ("MET" if holds else "UNMET"), rc
 
 
-def discharge_intent(rec, root):
-    """At finalize, read the declaration back. MET becomes a progress line. UNMET, UNARMED and ERROR
-    make the statement an open thread — verbatim, tier authored, carrying the declaration's own
+# Typed falsifiers (handoff/brief/typed_falsifiers.md). A brief may state how its claim would be
+# shown wrong as `falsifier` + `falsifier_cmd` + `falsifier_due`. The command PRINTS its verdict:
+# a discharge test reads every non-MET run as UNMET, and for a falsifier UNMET would mean HELD, so a
+# crashed instrument would score in the author's favour. Here both verdicts must be printed; anything
+# else is NO-READ (instrument silent, never a verdict).
+FALSIFIER_TIMEOUT = 60
+FALSIFIER_FIELDS_RE = r"^(falsifier|falsifier_cmd|falsifier_due):"
+CO_AUTHOR_RE = re.compile(r"^Co-Authored-By:\s*(.+?)\s*<", re.I | re.M)
+
+
+def read_falsifier(cmd, cwd, timeout=FALSIFIER_TIMEOUT):
+    """(verdict, rc, out_tail): FIRED / HELD only when rc is 0 and the last stdout line is exactly
+    that token; NO-READ for everything else — a crash, a timeout, a denial, empty or other output."""
+    try:
+        r = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "NO-READ", 124, "timeout after {}s".format(timeout)
+    except OSError as e:
+        return "NO-READ", 127, str(e)[:300]
+    lines = (r.stdout or "").strip().splitlines()
+    last = lines[-1].strip() if lines else ""
+    tail = ((r.stdout or "")[-300:] + ("\n[stderr] " + r.stderr[-300:] if r.stderr else "")).strip()
+    if r.returncode == 0 and last in ("FIRED", "HELD"):
+        return last, 0, tail
+    return "NO-READ", r.returncode, tail
+
+
+def falsifier_stated(root, path):
+    """(sha, committed_at, model) of the newest commit that changed this brief's falsifier lines —
+    the statement's provenance, read from git, never from the brief. None when no commit states it
+    (an uncommitted falsifier has no provable pre-statement)."""
+    out = git(root, "log", "-1", "--format=%H%x00%cI%x00%B", "-G", FALSIFIER_FIELDS_RE, "--", os.path.abspath(path))
+    if not out:
+        return None
+    sha, at, body = (out.split("\0") + ["", ""])[:3]
+    names = sorted({re.sub(r"\s*\(.*?\)", "", n).strip() for n in CO_AUTHOR_RE.findall(body)})
+    return sha, at, " + ".join(names) or None
+
+
+def falsifier_records(root):
+    d = os.path.join(paths(root)["handoff"], "falsifiers")
+    return [r for r in (load_json(p) for p in sorted(glob.glob(os.path.join(d, "*.json")))) if isinstance(r, dict)]
+
+
+def read_falsifiers(root, sid8, now=None):
+    """Read every committed falsifier whose due date has passed and that has no FIRED/HELD record
+    for its current statement; append one record each to handoff/falsifiers/. A NO-READ is recorded
+    and may be read again later; FIRED or HELD closes the statement. The command run is the
+    COMMITTED one (HEAD), so a dirty edit cannot change what is being judged. Returns printed rows."""
+    now = now or utcnow()
+    closed = {(r.get("brief"), r.get("stated_sha")) for r in falsifier_records(root) if r.get("verdict") in ("FIRED", "HELD")}
+    head = git(root, "rev-parse", "HEAD")
+    rows = []
+    for f, fm, _ in read_briefs(root):
+        if not fm.get("falsifier_cmd"):
+            continue
+        rel = os.path.relpath(f, root)
+        # Every field that gates or is judged comes from HEAD, never the working tree: a dirty edit
+        # must not be able to move the due date, swap the command, or close a statement early.
+        committed = git(root, "show", "HEAD:./" + rel)
+        cfm = parse_frontmatter(committed)[0] if committed else {}
+        cmd = cfm.get("falsifier_cmd")
+        st = falsifier_stated(root, f)
+        if not cmd or not st:
+            rows.append("  skip  {}  — falsifier not committed: no provable pre-statement".format(rel))
+            continue
+        due = parse_iso((cfm.get("falsifier_due") or "")[:10])
+        if not due:
+            rows.append("  skip  {}  — no committed falsifier_due (YYYY-MM-DD)".format(rel))
+            continue
+        if now.date() < due.date():
+            rows.append("  wait  {}  — due {}".format(rel, due.date().isoformat()))
+            continue
+        sha, at, model = st
+        if (rel, sha) in closed:
+            continue
+        stated_dt = parse_iso(at)
+        valid = bool(stated_dt and stated_dt.date() <= due.date())
+        verdict, rc, tail = read_falsifier(cmd, root)
+        rec = {
+            "kind": "falsifier_read", "brief": rel, "falsifier": cfm.get("falsifier"), "cmd": cmd,
+            "due": due.date().isoformat(), "stated_sha": sha, "stated_at": at, "stated_model": model,
+            "stated_before_due": valid, "read_at": iso(now), "tree": head, "verdict": verdict, "rc": rc,
+            "out_tail": tail, "reader_sid8": sid8,
+        }
+        slug = os.path.basename(rel)[:-3]
+        write_json(os.path.join(paths(root)["handoff"], "falsifiers", "{}__{}.json".format(stamp(now), slug)), rec)
+        rows.append("  read  {}  — {} (rc {}){}".format(rel, verdict, rc, "" if valid else " · stated AFTER its due date"))
+    return rows
+
+
+def discharge_intent(rec, root, run=True):
+    """At finalize, read the declaration back. MET becomes a progress line. UNMET, UNARMED, UNREAD and
+    ERROR make the statement an open thread — verbatim, tier authored, carrying the declaration's own
     done_when / expires / scope — so the next session's page names what this one meant to do and did
     not finish. Forward-intent without a model in the seat: the verb that was declared is the thread
-    that is open. Returns the verdict; ABSENT when nothing was declared."""
+    that is open. Returns the verdict; ABSENT when nothing was declared.
+
+    run=False is the SessionEnd hook's path: it never runs the declared command, which is UNREAD.
+    Hooks run outside the sandbox, and the command is read from the draft, which any sandboxed
+    session can write — a peer's draft included — so running it there would run that text unsandboxed
+    (hook_scripts_writable_sandbox_escape.md, Inventory 2026-12-09; Blake 2026-12-09: leave the
+    read-back to /handoff, whose `declare --check` runs inside the session's own sandbox)."""
     intent = rec.get("intent")
     if not isinstance(intent, dict) or not intent.get("statement"):
         return "ABSENT"
     test = intent.get("done_when")
     if not isinstance(test, dict) or not test.get("cmd"):
         verdict, rc = "UNARMED", None
+    elif not run:
+        verdict, rc = "UNREAD", None
     else:
         verdict, rc = run_discharge(test, root)
     stmt = intent["statement"]
@@ -994,6 +1402,9 @@ def discharge_intent(rec, root):
     thread = {"thread": stmt, "tier": "authored", "intent_verdict": verdict}
     if verdict == "UNARMED":
         thread["next_step"] = "declared, never armed: confirm by hand, or re-declare with --cmd so a handoff can read it back"
+    elif verdict == "UNREAD":
+        thread["next_step"] = ("armed, not read back: the SessionEnd hook runs no declared command; "
+                               "run done_when in a session, or `shed.py declare --check` before the next /handoff")
     elif verdict == "ERROR":
         thread["next_step"] = "done_when could not run (rc {}): fix the command or its scope, then re-run it".format(rc)
         thread["blockers"] = "instrument silent — not a verdict"
@@ -1011,7 +1422,7 @@ def cmd_declare(args, payload=None):
     Lands in this session's draft as `intent` (schemas/intent.json); the Stop hook carries it; finalize
     reads it back (discharge_intent). Re-declaring keeps the old statement under `superseded`.
     `--check` writes nothing: it reads the declaration back now (receipt_line)."""
-    root = home_root(os.path.abspath(args.root or "."))
+    root = home_root(project_root(os.path.abspath(args.root or ".")))
     if args.root is None and not os.path.isdir(paths(root)["handoff"]):
         # A defaulted root with no handoff/ is a wrong cwd, not a new repo: a worktree session's shell
         # starts at the repo ROOT, above the project dir the hooks write, and declaring there seeded a
@@ -1184,6 +1595,45 @@ def trunk_ref(root):
     return None
 
 
+def session_dir(root, payload=None):
+    """The checkout the session is actually in: the hook payload's cwd when it names a directory, else
+    root. Not the same thing on a hook path — hooks root at $CLAUDE_PROJECT_DIR (the main checkout's
+    project dir, see cmd_hook) while a worktree session's cwd is the worktree, so a branch read at root
+    says `main` for every worktree session (caught in review, 2026-10-13)."""
+    cwd = (payload or {}).get("cwd")
+    return cwd if isinstance(cwd, str) and cwd and os.path.isdir(cwd) else root
+
+
+def session_checkout(root, payload=None):
+    """root's own directory inside the session's checkout: the same project path (root's prefix within
+    its repo) under the toplevel of the checkout the payload cwd is in. A worktree session's cwd may be
+    the worktree ROOT while root is a project dir in the main checkout, so session_dir alone would scope
+    git to the whole monorepo. root when the cwd is root, is another repo, or git cannot map it."""
+    d = session_dir(root, payload)
+    if os.path.abspath(d) == os.path.abspath(root):
+        return root
+    mine, theirs = (git(x, "rev-parse", "--path-format=absolute", "--git-common-dir") for x in (root, d))
+    top, prefix = git(d, "rev-parse", "--show-toplevel"), git(root, "rev-parse", "--show-prefix")
+    if not mine or mine != theirs or not top or prefix is None:
+        return root
+    cand = os.path.join(top, prefix)
+    return cand if os.path.isdir(cand) else root
+
+
+def current_branch(root):
+    """The checkout's branch name; None when git cannot read it or HEAD is detached."""
+    b = git(root, "rev-parse", "--abbrev-ref", "HEAD")
+    return b if b and b != "HEAD" else None
+
+
+def is_trunk_branch(root, branch):
+    """True for the branch every session shares (trunk's name, else main/master when there is no
+    remote) — a branch that cannot tell one session's work from another's."""
+    trunk = trunk_ref(root)
+    names = {trunk.split("/", 1)[1]} if trunk else {"main", "master"}
+    return branch in names
+
+
 def trunk_archives(root, sessions_dir, sid8):
     """Archives for sid8 that trunk holds but this checkout may not. A /handoff record published by
     pushing a sha never lands in a shared checkout's tree until someone pulls, so a finalize run from
@@ -1229,6 +1679,7 @@ def cmd_handoff(args, payload=None):
     sid8 = sid8_from(args.sid8, payload)
     transcript = args.transcript or (payload or {}).get("transcript_path")
     p = paths(root)
+    groot = session_checkout(root, payload)  # git reads: the session's checkout, not the hook root
     draft_path = os.path.join(p["drafts"], sid8 + ".json")
     now = utcnow()
 
@@ -1241,25 +1692,30 @@ def cmd_handoff(args, payload=None):
     basis = [{"instrument": "transcript", "observed_at": iso(now),
               "state": "BLIND" if not (transcript and os.path.exists(transcript)) else ("read" if tr["turns"] else "empty")},
              {"instrument": "git", "observed_at": iso(now),
-              "state": "BLIND" if git(root, "rev-parse", "--git-dir") is None else "read"}]
+              "state": "BLIND" if git(groot, "rev-parse", "--git-dir") is None else "read"}]
     if basis[0]["state"] == "BLIND":
         basis[0]["detail"] = "no transcript at {!r}".format(transcript)
 
     # Which commits are THIS session's: the branch's own, under the project root (git_scope).
-    scope = git_scope(root)
+    scope = git_scope(groot)
     if basis[1]["state"] == "read":
         basis[1]["detail"] = scope["detail"]
     since = ["--since=" + iso(started)] + scope["range"]
-    log = git(root, "log", "--format=%h %s", *(since + ["--", "."])) or ""
+    # ...and closed at the last turn (plus a grace for a commit after the final words). Open-ended,
+    # a finalize run days later counted every peer commit up to then (0a6e7822: 31 of 34, 2026-10-27).
+    last = parse_iso(tr.get("last_ts"))
+    if last and started <= last <= now:
+        since.append("--until=" + iso(min(last + timedelta(seconds=UNTIL_GRACE_S), now)))
+    log = git(groot, "log", "--format=%h %s", *(since + ["--", "."])) or ""
     commits = [l for l in log.splitlines() if l.strip()]
     touched = set()
-    files = git(root, "log", "--name-only", "--format=", *(since + ["--", "."])) or ""
+    files = git(groot, "log", "--name-only", "--format=", *(since + ["--", "."])) or ""
     touched.update(l.strip() for l in files.splitlines() if l.strip())
-    status = git(root, "status", "--porcelain", "--", ".") or ""
+    status = git(groot, "status", "--porcelain", "--", ".") or ""
     touched.update(l[3:].strip() for l in status.splitlines() if l.strip())
 
     first_commit_s = None
-    ts = git(root, "log", "--reverse", "--format=%cI", "-n", "1", *(since + ["--", "."]))
+    ts = git(groot, "log", "--reverse", "--format=%cI", "-n", "1", *(since + ["--", "."]))
     fc = parse_iso(ts) if ts else None
     if fc:
         first_commit_s = int((fc - started).total_seconds())
@@ -1289,6 +1745,7 @@ def cmd_handoff(args, payload=None):
         "decisions": prev.get("decisions", []),
         "watch_outs": prev.get("watch_outs", []),
         "files_touched": sorted(touched),
+        "branch": current_branch(groot),
         "first_commit_seconds": first_commit_s,
         "basis": basis,
         "transcript_path": transcript,
@@ -1298,8 +1755,9 @@ def cmd_handoff(args, payload=None):
 
     if args.finalize:
         # A richer archive for this session may already exist (a /handoff skill, a human).
-        # shed is the backstop, never the overwrite: if one landed after we started, stand down.
-        label = superseding_archive(root, sid8, started)
+        # shed is the backstop, never the overwrite: if one landed after we started, stand down —
+        # and on shed's own archive when it already reaches the last turn.
+        label = superseding_archive(root, sid8, started, last)
         if label:
             try:
                 os.remove(draft_path)
@@ -1317,7 +1775,7 @@ def cmd_handoff(args, payload=None):
             for field in GATED_FIELDS:
                 if isinstance(seated.get(field), list):
                     rec[field] = seated[field]
-        verdict = discharge_intent(rec, root)
+        verdict = discharge_intent(rec, root, run=not getattr(args, "from_hook", False))
         if verdict != "ABSENT":
             metric(root, "intent", sid8=sid8, verdict=verdict)
         rejects = evidence_gate(rec, tr["turn_list"], root)
@@ -1334,7 +1792,6 @@ def cmd_handoff(args, payload=None):
         # The session ended at its last turn, not when finalize ran: a backlog finalized days later
         # (measured 2026-09-28, 18 archives stamped the same second) would otherwise read as the
         # newest work and bury the real last session. Fall back to now when the turn is unreadable.
-        last = parse_iso(tr.get("last_ts"))
         ended_at = last if last and started <= last <= now else now
         rec["ended_at"] = iso(ended_at)
         rec["extractiveness"] = extractiveness(rec, tr["turn_list"], commits)
@@ -1817,16 +2274,15 @@ def cmd_woosh(args, payload=None):
 
 def flip_brief(path, to, note, sid8=None):
     """flip_text over a file: written only when the flip parse-verified, so a failed flip leaves the
-    file as it was. Returns (old_status, error) — error None on success, and on a no-op."""
-    with open(path, encoding="utf-8", newline="") as f:
-        text = f.read()
-    old, out, err = flip_text(text, to, note, sid8)
-    if err or out is None:
-        return old, err
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8", newline="") as f:
-        f.write(out)
-    os.replace(tmp, path)
+    file as it was. Returns (old_status, error) — error None on success, and on a no-op. Holds the
+    directory's record_lock from the read to the rename, so concurrent flips land one after another."""
+    with record_lock(path):
+        with open(path, encoding="utf-8", newline="") as f:
+            text = f.read()
+        old, out, err = flip_text(text, to, note, sid8)
+        if err or out is None:
+            return old, err
+        replace_text(path, out)
     return old, None
 
 
@@ -1892,9 +2348,13 @@ def sweep_candidates(root, days=DECAY_DAYS, now=None):
 
 def brief_hold(fm):
     """Why a decayed brief is surfaced instead of vented, '' to vent it: `global` (load-bearing; a
-    quiet one is a thing to read) or `done_check` (its disposition may be `consumed`)."""
+    quiet one is a thing to read), `hands` (waits on Blake's hands, not on a pickup — silence is not
+    an answer; Blake-ruled 2026-10-23, hands_hold_reopen_security_2026_10) or `done_check` (its
+    disposition may be `consumed`)."""
     if str(fm.get("global", "")).strip().lower() in ("true", "yes", "1"):
         return "global"
+    if str(fm.get("hands", "")).strip().lower() in ("true", "yes", "1"):
+        return "hands"
     return "done_check" if str(fm.get("done_check", "") or "").strip() else ""
 
 
@@ -1966,6 +2426,12 @@ def cmd_sweep(args, payload=None):
                 ready.append(rel)
         for rel in ready:
             print("  ready: shed.py sweep --flip {} --to consumed".format(os.path.basename(rel)[:-3]))
+
+    if args.read_falsifiers:
+        rows = read_falsifiers(root, sid8)
+        print("# falsifiers — {} row{}".format(len(rows), "" if len(rows) == 1 else "s"))
+        for row in rows:
+            print(row)
 
     if not args.apply:
         if due:
@@ -2190,11 +2656,12 @@ def cmd_install(args, payload=None):
     for d in ("sessions", "drafts", "private"):
         os.makedirs(paths(root)[d], exist_ok=True)
     # Drafts and metrics are per-machine noise; the private layer is the human's own words and
-    # never leaves this machine; only the finalized shared archive is worth sharing.
+    # never leaves this machine; only the finalized shared archive is worth sharing. `.shed*` is
+    # record_lock's lock file and replace_text's temp files.
     gi = os.path.join(root, ".gitignore")
     try:
         existing = open(gi, encoding="utf-8").read() if os.path.exists(gi) else ""
-        wanted = [l for l in ("handoff/drafts/", "handoff/metrics.jsonl", "handoff/private/")
+        wanted = [l for l in ("handoff/drafts/", "handoff/metrics.jsonl", "handoff/private/", "handoff/**/.shed*")
                   if l not in existing.splitlines()]
         if wanted:
             with open(gi, "a", encoding="utf-8") as f:
@@ -2261,7 +2728,7 @@ def cmd_hook(args):
     project_dir = os.environ.get("CLAUDE_PROJECT_DIR") or ""
     if not os.path.isdir(project_dir):
         project_dir = ""
-    args.root = os.path.abspath(args.root or project_dir or payload.get("cwd") or os.getcwd())
+    args.root = project_root(os.path.abspath(args.root or project_dir or payload.get("cwd") or os.getcwd()))
     args.sid8 = None
     args.transcript = None
     if args.event == "session-start":
@@ -2274,6 +2741,8 @@ def cmd_hook(args):
         return cmd_handoff(args, payload)
     if args.event == "session-end":
         args.finalize = True
+        # Outside the sandbox: finalize runs no declared command (discharge_intent, UNREAD).
+        args.from_hook = True
         # The draft seat runs here, once, not on every Stop: a small local model takes 15–20 s a call
         # (witness 2026-09-29), and Stop fires every turn (blake-directed 2026-09-29).
         args.seat = bool(os.environ.get("SHED_MODEL"))
@@ -2285,6 +2754,11 @@ def cmd_hook(args):
 
 # ---------------------------------------------------------------- main
 
+# Subcommands that read or write <root>/handoff/: their root goes through project_root. `install` wires
+# <root>/.claude/settings.json and `proof` reads commits; both mean the dir they were given.
+REROOTED = frozenset(("orient", "drafts", "handoff", "draft", "verify", "woosh", "sweep"))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="shed.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -2294,6 +2768,14 @@ def main(argv=None):
     o.add_argument("--max-lines", type=int, default=MAX_LINES_DEFAULT, help="0 = no ceiling")
     o.add_argument("--sid8")
     o.set_defaults(fn=cmd_orient)
+
+    dr = sub.add_parser("drafts", help="the list behind the page's counts: other sessions' drafts — live, gone, unsorted")
+    dr.add_argument("--root", default=".")
+    dr.add_argument("--sid8", help="this session, left out of the list")
+    dr.add_argument("--live", action="store_true", help="only sessions the harness roster lists")
+    dr.add_argument("--gone", action="store_true", help="only finalize jobs: a clean roster read lacks them")
+    dr.add_argument("--unknown", action="store_true", help="only the unsorted: the roster could not be read")
+    dr.set_defaults(fn=cmd_drafts)
 
     d = sub.add_parser("declare", help="one sentence of what this session means to do, before it touches files")
     d.add_argument("statement", nargs="?")
@@ -2355,6 +2837,8 @@ def main(argv=None):
     sw = sub.add_parser("sweep", help="the decay vent: list (or --apply) briefs past 30d without a body edit or past expires")
     sw.add_argument("--apply", action="store_true", help="flip the due briefs to declined (dry run otherwise)")
     sw.add_argument("--run-checks", action="store_true", help="run each open brief's done_check and name the ones ready to flip")
+    sw.add_argument("--read-falsifiers", action="store_true",
+                    help="run each due, committed falsifier_cmd and append a FIRED/HELD/NO-READ record to handoff/falsifiers/")
     sw.add_argument("--idle-days", type=int, default=DECAY_DAYS)
     sw.add_argument("--flip", metavar="SLUG", help="flip one brief's status by hand (with --to)")
     sw.add_argument("--to", choices=BRIEF_STATUSES)
@@ -2394,6 +2878,8 @@ def main(argv=None):
         return cmd_check(args)
     if args.root is not None:  # declare leaves it None so it can tell a defaulted root from a chosen one
         args.root = os.path.abspath(args.root)
+        if args.cmd in REROOTED:
+            args.root = project_root(args.root)
     return args.fn(args)
 
 

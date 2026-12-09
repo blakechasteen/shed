@@ -26,7 +26,7 @@ the part that is protocol.
 
 ```
 shed.py        the CLI and the hook entry points — stdlib only, Python 3.9+
-test_shed.py   ~310 checks, no credentials: python3 test_shed.py (the draft-seat
+test_shed.py   ~375 checks, no credentials: python3 test_shed.py (the draft-seat
                checks bind 127.0.0.1; a sandbox that forbids it fails them by name)
 schemas/       the protocol's file formats — eight JSON Schemas + fixtures
 ```
@@ -49,7 +49,9 @@ the drafts, the metrics and the private layer — only the finalized shared
 archive is worth sharing. When `shed.py` lives
 in the same checkout as the target, the hook addresses it as
 `$CLAUDE_PROJECT_DIR/<relative path>`, so it survives worktrees, clones, and
-other machines. The hooks root their files there too — `$CLAUDE_PROJECT_DIR`
+other machines. Hooks run outside Claude Code's sandbox, and a copy inside the
+repo is a file any sandboxed session can edit; if you use the sandbox, keep
+shed in a clone outside every directory your sessions can write, as above. The hooks root their files there too — `$CLAUDE_PROJECT_DIR`
 first, the payload's cwd only when the harness sets none: in a linked
 worktree the cwd is the repo root, not the project directory that holds
 `handoff/`. If a richer archive for the session already exists at
@@ -73,26 +75,43 @@ with it, a session asked only to add a flag declared from the page alone.)
 
 ## The one page
 
-`shed.py orient` prints, in this order and under a ceiling of 40 lines:
+`shed.py orient` prints, in this order and under a ceiling of 40 lines. The
+ceiling is a contract, not a cap: every section has a budget, forward-looking
+blocks come before backward-looking ones, and with every budget full the page
+still fits (`test_shed.py` asserts it), so the ceiling only ever reaches what
+no budget bounds:
 
 - the repo, branch, sha, and how many files are uncommitted
 - **the recorded notice**, always line two: the session is written to
   `handoff/` — private on this machine, shared in git. Consent by disclosure,
   not by choice; an agent that cannot decline being recorded is under
   surveillance, and the notice names that rather than resolving it
-- the last finalized session: who, when, its `tldr`, its `open_threads` and
-  `watch_outs`
-- any *unfinalized* draft from another session (a session that ended without
-  its `SessionEnd` hook firing — the hook is best-effort, so this is normal)
-- commits since that session
+- **working now**: how many other sessions live on this machine have a draft,
+  and what the declared ones declared (4 named). A session is live when the
+  Claude Code harness lists it in `~/.claude/sessions/` (`CLAUDE_SESSIONS_DIR`
+  overrides). The per-draft list that used to stand here is retired: the
+  model's last sentence from a session that ended days ago told nobody
+  anything, and in the repo shed came from it took 22 of the 40 lines
+- the last finalized session: who, when, where its archive is, its `tldr`,
+  then 4 of its `open_threads` and 4 of its `watch_outs` — the archive has
+  the rest
 - open briefs, if the repo keeps `handoff/brief/*.md` with `status: open` and
   a `done_when`, created or **body-edited** within 30 days and not past its own
   `expires` — the 8 newest by `created`, with the total and how many decayed,
   so a repo with hundreds still fits on the page. This is the same predicate
   `sweep` vents on: the page and the files cannot disagree about what decayed
+- commits since that session, the 4 newest
+- one line of counts: drafts from sessions no longer live (finalize jobs — a
+  session that ended without its `SessionEnd` hook firing, which is normal),
+  drafts hidden because an archive already covers them, and drafts the page
+  could not sort because the roster could not be read — never "gone" from a
+  failed read. `shed.py drafts` lists all of them (`--live`, `--gone`,
+  `--unknown`), each labelled by the human's first sentence, with its
+  declaration
 
-The ceiling is enforced, not advisory: the page truncates with a marker and
-`--max-lines 0` shows everything. A human reads this page, an agent gets it as
+The ceiling is enforced, not advisory: the page truncates with a marker;
+`--max-lines 0` lifts it, and the budgets stay — the archive has the rest. A
+human reads this page, an agent gets it as
 context, a voice can speak it. If all three can use the same page, the
 protocol is agent-agnostic by construction.
 
@@ -121,6 +140,15 @@ At finalize the declaration is **read back**:
 | **UNMET** — it fails | the statement becomes an `open_thread`, verbatim, `tier: authored`, carrying the declaration's own `done_when`, `expires` and `scope` |
 | **UNARMED** — no `--cmd` | same thread; next step says to confirm by hand or re-declare armed |
 | **ERROR** — rc 124 / 126 / 127 / 128 | same thread, with `blockers: instrument silent — not a verdict` |
+| **UNREAD** — armed, finalized by the `SessionEnd` hook | same thread; next step says to run the command in a session |
+
+The `SessionEnd` hook never runs a declared command. Hooks run outside Claude
+Code's sandbox, and the draft the command is read from is a file any
+sandboxed session can write, a peer's draft included, so running it there
+would run that text unsandboxed. An armed intent the hook finalizes is
+recorded as UNREAD, and the next session's page names it as an open thread.
+`declare --check` reads the command back inside the session, under the
+sandbox, but does not record the verdict.
 
 This is forward-intent **without a model in the seat**: the first archive
 shed finalized on a real session carried zero open threads, because the
@@ -189,6 +217,10 @@ day, on any machine, whatever its local zone.
 - **`--run-checks` is explicit.** A sweep must not run shell commands out of
   repo files as a side effect; with the flag it runs each `done_check` and
   names the ones that hold as ready to flip — and flips nothing.
+- **Concurrent flips land one after another.** `--flip` and `--apply` hold the
+  brief directory's lock (`handoff/brief/.shed.lock`, gitignored) from read to
+  write, and every record shed writes goes through a temp file of its own
+  process. An editor writing the file directly takes no lock.
 - **The hooks never sweep.** Orient already hides what decayed; sweep makes the
   files say so, and that is a person's (or a session's) call to make.
 - **A scheduler may, through the library.** `sweep_candidates(root)` is the
@@ -386,7 +418,7 @@ it is becomes a question the moment a second party arrives.
 ## Verify
 
 ```sh
-python3 test_shed.py                      # ~310 checks
+python3 test_shed.py                      # ~375 checks
 python3 shed.py orient --root /path/to/your/repo   # the page, ~0.25s
 python3 shed.py sweep --root /path/to/your/repo    # dry run: what decayed, what is held
 python3 shed.py check record handoff/sessions/<ended>__<sid8>.json   # form check

@@ -58,8 +58,8 @@
     },
     "intent_verdict": {
       "type": "string",
-      "enum": ["UNMET", "UNARMED", "ERROR"],
-      "description": "Set when the entry was written by finalize from the session's declared intent (`declare`): the statement, verbatim and authored, carrying its own done_when. MET never becomes a thread — it becomes a progress line."
+      "enum": ["UNMET", "UNARMED", "UNREAD", "ERROR"],
+      "description": "Set when the entry was written by finalize from the session's declared intent (`declare`): the statement, verbatim and authored, carrying its own done_when. MET never becomes a thread — it becomes a progress line. UNREAD: armed, but finalized by the SessionEnd hook, which runs outside the sandbox and so runs no declared command."
     },
     "origin_sid8": {
       "type": "string",

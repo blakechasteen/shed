@@ -62,6 +62,10 @@
       "type": "array", "items": { "type": "string" }, "x-scope": "shared", "x-tier": "derived",
       "description": "Union of paths in commits since `started_at` and paths dirty at draft time, sorted. Paths only — a filename is a pointer, never content."
     },
+    "branch": {
+      "type": ["string", "null"], "x-scope": "shared", "x-tier": "derived",
+      "description": "The branch the session's checkout was on when the record was written; null when it could not be read or HEAD was detached. One of orient's two continuation signals (the other is the same sid8): a later session starting on the same NON-trunk branch is shown this record's threads and watch-outs in full. Trunk is every session's branch, so it never signals continuation."
+    },
     "first_commit_seconds": {
       "type": ["integer", "null"], "x-scope": "shared", "x-tier": "derived",
       "description": "Seconds from `started_at` to the session's first commit; null when there was none. One of the arc's two coordination-cost numbers (the other is est_tokens to orient, in metrics.jsonl)."

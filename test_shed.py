@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """shed tests — no network, no credentials, stdlib only. Run: python3 test_shed.py"""
+import atexit
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -36,6 +38,30 @@ def git(cwd, *a):
     subprocess.run(["git", "-C", cwd] + list(a), check=True, capture_output=True,
                    env=dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
                             GIT_COMMITTER_EMAIL="t@t"))
+
+
+def git_at(cwd, when, *a):
+    """git with both author and committer dates pinned: the body clock reads `--since`, which is committer time."""
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    if when:
+        env.update(GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when)
+    return subprocess.run(["git", "-C", cwd] + list(a), capture_output=True, text=True, env=env)
+
+
+# Liveness on the page is read from the harness roster (~/.claude/sessions/*.json). Point shed at a scratch
+# roster so no check reads — or depends on — the sessions live on the machine running the suite.
+ROSTER = tempfile.mkdtemp(prefix="shed-roster-")
+os.environ["CLAUDE_SESSIONS_DIR"] = ROSTER
+atexit.register(shutil.rmtree, ROSTER, True)
+
+
+def roster(*sid8s):
+    """Rewrite the scratch roster: one harness file per live sid8 (none at all = an unreadable roster)."""
+    for f in os.listdir(ROSTER):
+        os.remove(os.path.join(ROSTER, f))
+    for i, s in enumerate(sid8s):
+        with open(os.path.join(ROSTER, "{}.json".format(1000 + i)), "w") as f:
+            json.dump({"pid": 1000 + i, "sessionId": s + "-0000-0000-0000-000000000000", "name": "t-{}".format(i)}, f)
 
 
 def fresh_repo(tmp):
@@ -89,11 +115,25 @@ with tempfile.TemporaryDirectory() as tmp:
     d2 = json.load(open(os.path.join(tmp, "handoff/drafts/aaaa1111.json")))
     check("refresh keeps started_at", d2["started_at"] == d["started_at"])
 
-    # a different session's draft shows in orient as unfinalized
+    # a different session's draft is counted on the page — live when the harness roster lists it — and
+    # listed by `drafts`, labelled by the human's words (session_topic), never the model's last sentence
+    roster("aaaa1111")
     rc, out, _ = sh(["orient", "--root", tmp, "--sid8", "bbbb2222"], tmp)
-    check("orient shows other session's draft", "Unfinalized draft from aaaa1111" in out, out)
+    check("orient counts a live peer's draft", "Working now: 1 other live session with a draft, 0 declared" in out, out)
+    rc, out, _ = sh(["drafts", "--root", tmp, "--sid8", "bbbb2222"], tmp)
+    check("drafts lists it by the human's first sentence", rc == 0 and "live (on the harness roster): 1" in out
+          and "aaaa1111 (started" in out and "fix the login bug please" in out and "Done." not in out, out)
     rc, out, _ = sh(["orient", "--root", tmp, "--sid8", "aaaa1111"], tmp)
-    check("orient hides own draft", "Unfinalized draft" not in out, out)
+    check("orient hides own draft", "Working now" not in out and "Drafts:" not in out, out)
+    roster("zzzz9999")  # a clean roster that lacks aaaa1111: that session is gone, its draft a finalize job
+    rc, out, _ = sh(["orient", "--root", tmp, "--sid8", "bbbb2222"], tmp)
+    check("orient counts a gone peer's draft as a finalize job", "Working now" not in out
+          and "Drafts: 1 from sessions no longer live — finalize jobs — python3 " in out and " drafts lists them" in out, out)
+    roster()
+    rc, out, _ = sh(["orient", "--root", tmp, "--sid8", "bbbb2222"], tmp)
+    check("orient never calls a draft gone from an unread roster",
+          "no longer live" not in out and "Drafts: 1 unsorted (harness roster unread)" in out, out)
+    roster("zzzz9999")
 
     # a draft a /handoff archive already covers is not "unfinalized": finalize would stand down on it
     os.makedirs(os.path.join(tmp, "handoff/sessions"), exist_ok=True)
@@ -104,12 +144,15 @@ with tempfile.TemporaryDirectory() as tmp:
     json.dump({"sid8": "stal0001", "source": "skill", "ended_at": "2026-01-02T00:00:00Z"}, open(stale_arch, "w"))
     rc, out, _ = sh(["orient", "--root", tmp, "--sid8", "bbbb2222", "--max-lines", "0"], tmp)
     check("orient hides a draft its /handoff archive supersedes",
-          "Unfinalized draft from stal0001" not in out and "1 stale draft hidden" in out
-          and "Unfinalized draft from aaaa1111" in out, out)
-    # an archive that ended BEFORE the draft started is an earlier session under the same sid8: keep showing it
+          "1 already archived by /handoff, hidden" in out and "1 from sessions no longer live" in out, out)
+    rc, out, _ = sh(["drafts", "--root", tmp, "--sid8", "bbbb2222"], tmp)
+    check("drafts hides it too, and says so", "stal0001" not in out and "hidden: 1 already archived by /handoff" in out, out)
+    # an archive that ended BEFORE the draft started is an earlier session under the same sid8: keep counting it
     json.dump({"sid8": "stal0001", "source": "skill", "ended_at": "2025-12-31T00:00:00Z"}, open(stale_arch, "w"))
     rc, out, _ = sh(["orient", "--root", tmp, "--sid8", "bbbb2222", "--max-lines", "0"], tmp)
-    check("orient keeps a draft newer than the sid8's archive", "Unfinalized draft from stal0001" in out, out)
+    check("orient keeps a draft newer than the sid8's archive", "2 from sessions no longer live" in out, out)
+    rc, out, _ = sh(["drafts", "--root", tmp, "--sid8", "bbbb2222", "--gone"], tmp)
+    check("drafts --gone names it", "stal0001 (started 2026-01-01T00:00:00Z): Archived." in out, out)
     os.remove(stale_arch)
     os.remove(os.path.join(tmp, "handoff/drafts/stal0001.json"))
 
@@ -126,20 +169,63 @@ with tempfile.TemporaryDirectory() as tmp:
     a["open_threads"] = [{"thread": "ship it", "next_step": "tag v1"}]
     a["watch_outs"] = ["CI is flaky on mondays"]
     json.dump(a, open(os.path.join(tmp, final), "w"))
+    check("archive records its branch", a.get("branch") == "main", a.get("branch"))
     rc, out, _ = sh(["orient", "--root", tmp, "--sid8", "cccc3333"], tmp)
     check("orient names last session", "Last session: aaaa1111" in out, out)
+    check("orient: an unrelated session gets the counts, not the threads (D8)",
+          "not continued here: 1 open thread, 1 watch out in the archive" in out and "ship it" not in out
+          and "CI is flaky" not in out and "Continuing" not in out, out)
+    rc, out, _ = sh(["orient", "--root", tmp, "--sid8", "aaaa1111"], tmp)
+    check("orient: a resumed session continues its own record (D8)",
+          "Continuing (same session aaaa1111): aaaa1111" in out and "Last session:" not in out, out)
     check("orient shows open thread", "ship it -> tag v1" in out, out)
     check("orient shows watch out", "CI is flaky" in out, out)
+    # the same NON-trunk branch is the other continuation signal; trunk never is (every session shares it)
+    git(tmp, "checkout", "-q", "-b", "feat-x")
+    rc, out, _ = sh(["orient", "--root", tmp, "--sid8", "cccc3333"], tmp)
+    check("orient: a branch the record was not written on is not a continuation", "Continuing" not in out, out)
+    a["branch"] = "feat-x"
+    json.dump(a, open(os.path.join(tmp, final), "w"))
+    rc, out, _ = sh(["orient", "--root", tmp, "--sid8", "cccc3333"], tmp)
+    check("orient: the same non-trunk branch continues the record (D8)",
+          "Continuing (same branch feat-x): aaaa1111" in out and "ship it -> tag v1" in out, out)
+    git(tmp, "checkout", "-q", "main")
+    a["branch"] = "main"
+    json.dump(a, open(os.path.join(tmp, final), "w"))
+    rc, out, _ = sh(["orient", "--root", tmp, "--sid8", "cccc3333"], tmp)
+    check("orient: trunk never signals continuation", "Continuing" not in out and "not continued here" in out, out)
+    # hooks root at the main checkout ($CLAUDE_PROJECT_DIR) while a worktree session's cwd is the worktree:
+    # the branch is read where the session is (payload cwd), the archives where the root is
+    wt = tempfile.mkdtemp()
+    os.rmdir(wt)
+    git(tmp, "worktree", "add", "-q", "-b", "feat-wt", wt)
+    pl = json.dumps({"session_id": "wtwt0001-rest", "cwd": wt, "transcript_path": t, "hook_event_name": "Stop"})
+    sh(["hook", "stop", "--root", tmp], tmp, stdin=pl)
+    dw = json.load(open(os.path.join(tmp, "handoff/drafts/wtwt0001.json")))
+    check("hook draft records the session's worktree branch, not the root's", dw.get("branch") == "feat-wt", dw.get("branch"))
+    os.remove(os.path.join(tmp, "handoff/drafts/wtwt0001.json"))
+    a["branch"] = "feat-wt"
+    json.dump(a, open(os.path.join(tmp, final), "w"))
+    pl = json.dumps({"session_id": "wtwt0002-rest", "cwd": wt, "hook_event_name": "SessionStart"})
+    rc, out, _ = sh(["hook", "session-start", "--root", tmp], tmp, stdin=pl)
+    check("hook orient continues by the worktree's branch while rooted at the main checkout",
+          "Continuing (same branch feat-wt): aaaa1111" in out, out)
+    git(tmp, "worktree", "remove", "--force", wt)
+    git(tmp, "branch", "-q", "-D", "feat-wt")
+    a["branch"] = "main"
+    json.dump(a, open(os.path.join(tmp, final), "w"))
 
     # 4. line ceiling truncates with a marker
     for i in range(50):
         a["watch_outs"].append("w%d" % i)
     json.dump(a, open(os.path.join(tmp, final), "w"))
-    rc, out, _ = sh(["orient", "--root", tmp, "--max-lines", "10"], tmp)
+    rc, out, _ = sh(["orient", "--root", tmp, "--max-lines", "10", "--sid8", "aaaa1111"], tmp)
     check("ceiling holds", len(out.rstrip("\n").splitlines()) == 10, len(out.splitlines()))
     check("ceiling marker", "hidden by the ceiling" in out)
-    rc, out, _ = sh(["orient", "--root", tmp, "--max-lines", "0"], tmp)
-    check("ceiling off", "w49" in out)
+    rc, out, _ = sh(["orient", "--root", tmp, "--max-lines", "0", "--sid8", "aaaa1111"], tmp)
+    check("ceiling off, budget on: 4 of 51 watch outs shown, the archive named for the rest",
+          "hidden by the ceiling" not in out and "watch outs (4 of 51):" in out and "- w2" in out and "- w3" not in out
+          and final in out, out)
 
     # 5. open briefs: status open + done_when + touched within 30d shows; declined does not
     bdir = os.path.join(tmp, "handoff", "brief")
@@ -247,7 +333,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check("human_first verbatim (private record)", p1["human_first"] == "please retag the release and fix the flaky monday CI job.", p1.get("human_first"))
     check("human_last verbatim (single user turn = same sentence)", p1["human_last"] == p1["human_first"])
     check("private record points at its archive", p1["archive"] == os.path.basename(out.strip()), p1.get("archive"))
-    rc, out, _ = sh(["orient", "--root", tmp, "--max-lines", "0", "--sid8", "zzzz0000"], tmp)
+    rc, out, _ = sh(["orient", "--root", tmp, "--max-lines", "0", "--sid8", "aaaa0001"], tmp)
     lines = out.splitlines()
     hf = next((i for i, l in enumerate(lines) if "human first:" in l), None)
     td = next((i for i, l in enumerate(lines) if "tldr:" in l), None)
@@ -311,7 +397,7 @@ with tempfile.TemporaryDirectory() as tmp:
     tp = draft_with("aaaa0008", {"open_threads": [dict(carried, origin_sid8="nope0000")]})
     rc, out, _ = sh(["handoff", "--root", tmp, "--transcript", tp, "--sid8", "aaaa0008", "--finalize"], tmp)
     check("origin_sid8 unknown archive rejected", rc != 0 and "no archive" in out, out)
-    rc, out, _ = sh(["orient", "--root", tmp, "--max-lines", "0", "--sid8", "zzzz0000"], tmp)
+    rc, out, _ = sh(["orient", "--root", tmp, "--max-lines", "0", "--sid8", "aaaa0006"], tmp)
     check("orient marks tier + origin", "[interpreted, from aaaa0005]" in out, out)
 
     # 10. private layer (handoff/brief/shed_private_layer.md): the record splits BEFORE any human
@@ -341,7 +427,7 @@ with tempfile.TemporaryDirectory() as tmp:
     sh_, pr_ = shedmod.split_record({"sid8": "x", "tldr": "t", "human_last": "secret"}, share=())
     check("allowlist: split_record drops private fields with no share", "human_last" not in sh_ and pr_["human_last"] == "secret")
     # orient reads the private record back on THIS machine (her words, before tldr) and states the recording
-    rc, out, _ = sh(["orient", "--root", tmp, "--max-lines", "0", "--sid8", "zzzz0000"], tmp)
+    rc, out, _ = sh(["orient", "--root", tmp, "--max-lines", "0", "--sid8", "bbbb0001"], tmp)
     lines = out.splitlines()
     check("recorded notice is line 2 of the page", len(lines) > 1 and lines[1].startswith("Recorded: ") and "private/" in lines[1] and "shared in git" in lines[1], lines[:2])
     check("private layer: orient reads her words back from private/", "human first: the sloop should remember where I moored it." in out, out)
@@ -544,12 +630,71 @@ with tempfile.TemporaryDirectory() as tmp:
     check("declare with a defaulted root and no handoff/ there refuses, seeding nothing",
           rc == 2 and "no handoff/" in out and not os.path.exists(os.path.join(fresh, "sub", "handoff")), out)
     os.rmdir(os.path.join(fresh, "sub"))
+    # project_root: the handoff/ shed reads is the one whose sessions/ is TRACKED in the checkout. A by-hand
+    # run from the repo root, from under handoff/, or with an explicit --root at the repo root must land in
+    # the project dir that holds it — and a stray, untracked handoff/ seeded earlier at the root must not win
+    # (2026-10-31 .. 2026-11-07: three sessions' declares and a sweep's metrics went to mythrl-dev/handoff/
+    # and brief/handoff/; `drafts` from the root showed 3 sessions of 22).
+    proj = os.path.join(tmp, "proj")
+    os.makedirs(proj)
+    fresh_repo(proj)
+    os.makedirs(os.path.join(proj, "sub/handoff/sessions"))
+    with open(os.path.join(proj, "sub/handoff/sessions/2026-09-23T20-00-00Z__seed0000.json"), "w") as f:
+        f.write("{}\n")
+    git(proj, "add", "sub/handoff")
+    git(proj, "commit", "-q", "-m", "archive")
+    os.makedirs(os.path.join(proj, "handoff/sessions"))  # the stray: untracked, at the repo root
+    rc, out, err = sh(["declare", "from the repo root", "--sid8", "pr000001"], proj)
+    check("declare from the repo root lands in the project dir whose handoff/sessions is tracked",
+          rc == 0 and os.path.exists(os.path.join(proj, "sub/handoff/drafts/pr000001.json"))
+          and not os.path.exists(os.path.join(proj, "handoff/drafts")), out + err)
+    check("the rerooting is said once on stderr", err.count("rooted at") == 1 and os.path.join(proj, "sub") in err, err)
+    rc, out, err = sh(["declare", "explicit wrong root", "--root", proj, "--sid8", "pr000002"], proj)
+    check("an explicit --root at the repo root is rerooted the same way",
+          rc == 0 and os.path.exists(os.path.join(proj, "sub/handoff/drafts/pr000002.json"))
+          and not os.path.exists(os.path.join(proj, "handoff/drafts")), out + err)
+    os.makedirs(os.path.join(proj, "sub/handoff/brief"))
+    rc, out, err = sh(["declare", "from under handoff", "--sid8", "pr000003"], os.path.join(proj, "sub/handoff/brief"))
+    check("declare from handoff/brief/ walks up to the project dir, seeding no brief/handoff/",
+          rc == 0 and os.path.exists(os.path.join(proj, "sub/handoff/drafts/pr000003.json"))
+          and not os.path.exists(os.path.join(proj, "sub/handoff/brief/handoff")), out + err)
+    os.makedirs(os.path.join(proj, "sub/handoff/brief/handoff"))  # a tracked stray under brief/ (the vent swept one)
+    with open(os.path.join(proj, "sub/handoff/brief/handoff/metrics.jsonl"), "w") as f:
+        f.write("{}\n")
+    git(proj, "add", "sub/handoff/brief")
+    git(proj, "commit", "-q", "-m", "stray swept in")
+    rc, out, err = sh(["declare", "--check", "--sid8", "pr000003"], os.path.join(proj, "sub/handoff/brief"))
+    check("a tracked stray with no sessions/ still does not pass for the archive",
+          out.strip() == "UNARMED · from under handoff", out + err)
+    rc, out, err = sh(["drafts", "--root", proj], proj)
+    check("drafts from the repo root lists the project dir's drafts", rc == 0 and "pr000001" in out, out + err)
+    rc, out, err = sh(["declare", "--check", "--sid8", "pr000001"], proj)
+    check("declare --check from the repo root reads that same draft", out.strip() == "UNARMED · from the repo root", out + err)
+    rc, out, err = sh(["declare", "--check", "--sid8", "pr000001", "--root", os.path.join(proj, "sub")], proj)
+    check("a root that already holds the archive is left alone, silently",
+          "rooted at" not in err and out.strip() == "UNARMED · from the repo root", err)
+    # A nested checkout's handoff/ is someone else's archive: it never reroots its parent.
+    nest = os.path.join(tmp, "nest")
+    os.makedirs(nest)
+    fresh_repo(nest)
+    other = os.path.join(nest, "other")
+    os.makedirs(other)
+    fresh_repo(other)
+    os.makedirs(os.path.join(other, "handoff/sessions"))
+    with open(os.path.join(other, "handoff/sessions/2026-09-23T20-00-00Z__seed0001.json"), "w") as f:
+        f.write("{}\n")
+    git(other, "add", "handoff")
+    git(other, "commit", "-q", "-m", "archive")
+    rc, out, err = sh(["declare", "beside a nested repo", "--sid8", "pr000004"], nest)
+    check("a nested checkout's tracked handoff/ does not reroot its parent (declare still refuses)",
+          rc == 2 and "no handoff/" in out and not os.path.exists(os.path.join(other, "handoff/drafts")), out + err)
     t1 = transcript(fresh, "build the gadget please", "Started on the gadget.")
     sh(["handoff", "--root", fresh, "--transcript", t1, "--sid8", "dcl00001"], fresh)
     dd = json.load(open(os.path.join(fresh, "handoff/drafts/dcl00001.json")))
     check("declare: the Stop refresh carries intent", dd.get("intent", {}).get("statement") == "make the gadget", dd.get("intent"))
+    roster("dcl00001")
     rc, out, _ = sh(["orient", "--root", fresh, "--sid8", "dcl00002", "--max-lines", "0"], fresh)
-    check("orient shows a peer's live declaration", "declared: make the gadget" in out, out)
+    check("orient shows a peer's live declaration", "- dcl00001 declared: make the gadget" in out, out)
     rc, out, _ = sh(["handoff", "--root", fresh, "--transcript", t1, "--sid8", "dcl00001", "--finalize"], fresh)
     check("declare: unarmed finalize rc0", rc == 0, out)
     a = json.load(open(os.path.join(fresh, out.strip())))
@@ -560,7 +705,10 @@ with tempfile.TemporaryDirectory() as tmp:
     check("declare: an archive with intent is record.json's shape", shedmod.check_shape(a, shedmod.schema("record")) == [],
           shedmod.check_shape(a, shedmod.schema("record")))
     rc, out, _ = sh(["orient", "--root", fresh, "--sid8", "dcl00002", "--max-lines", "0"], fresh)
-    check("orient: the next session's page names the declared thread",
+    check("orient: an unrelated next session sees the declared thread as a count (D8)",
+          "not continued here: 1 open thread, 0 watch outs in the archive" in out and "make the gadget ->" not in out, out)
+    rc, out, _ = sh(["orient", "--root", fresh, "--sid8", "dcl00001", "--max-lines", "0"], fresh)
+    check("orient: the resumed session's page names the declared thread",
           "declared: make the gadget" in out and "- make the gadget ->" in out and "[intent UNARMED]" in out, out)
     rc, out, _ = sh(["declare", "x", "--root", fresh, "--sid8", "dcl00003", "--cmd", "true"], fresh)
     check("declare: --cmd without --expires refused", rc == 2 and "--expires" in out, out)
@@ -584,6 +732,26 @@ with tempfile.TemporaryDirectory() as tmp:
     a = json.load(open(os.path.join(fresh, out.strip())))
     check("declare: ERROR (rc 127) is a thread with blockers, never MET",
           a["open_threads"][0]["intent_verdict"] == "ERROR" and "instrument silent" in a["open_threads"][0]["blockers"], a["open_threads"])
+    # The SessionEnd hook runs outside the sandbox and reads the command from a draft any sandboxed session can
+    # write, so it never runs it: UNREAD (hook_scripts_writable_sandbox_escape.md, Inventory 2026-12-09).
+    sh(["declare", "arm a command the hook must not run", "--root", fresh, "--sid8", "dcl00006", "--cmd", "touch hook_ran.txt",
+        "--expires", "2099-01-01"], fresh)
+    rc, out, err = sh(["hook", "session-end", "--root", fresh], fresh,
+                      stdin=json.dumps({"session_id": "dcl00006-rest", "cwd": fresh, "transcript_path": t2}))
+    arch = [f for f in os.listdir(os.path.join(fresh, "handoff/sessions")) if f.endswith("__dcl00006.json")]
+    a = json.load(open(os.path.join(fresh, "handoff/sessions", arch[0]))) if arch else {}
+    th = a.get("open_threads", [])
+    check("hook session-end runs no declared command", rc == 0 and not os.path.exists(os.path.join(fresh, "hook_ran.txt")), out + err)
+    check("hook session-end: an armed intent is UNREAD, an authored thread carrying its done_when",
+          len(th) == 1 and th[0]["intent_verdict"] == "UNREAD" and th[0]["done_when"]["cmd"] == "touch hook_ran.txt"
+          and "declare --check" in th[0]["next_step"], th)
+    check("hook session-end: an UNREAD archive is record.json's shape", bool(a) and shedmod.check_shape(a, shedmod.schema("record")) == [],
+          shedmod.check_shape(a, shedmod.schema("record")) if a else "no archive")
+    sh(["declare", "the typed finalize still reads back", "--root", fresh, "--sid8", "dcl00007", "--cmd", "touch typed_ran.txt",
+        "--expires", "2099-01-01"], fresh)
+    rc, out, _ = sh(["handoff", "--root", fresh, "--transcript", t2, "--sid8", "dcl00007", "--finalize"], fresh)
+    check("a typed `handoff --finalize` still runs the read-back (control for the hook check above)",
+          os.path.exists(os.path.join(fresh, "typed_ran.txt")), out)
     m = [json.loads(l) for l in open(os.path.join(fresh, "handoff", "metrics.jsonl"))]
     check("declare: metrics carry declare + intent-verdict events",
           any(r["event"] == "declare" for r in m) and any(r["event"] == "intent" and r.get("verdict") == "MET" for r in m))
@@ -618,17 +786,18 @@ with tempfile.TemporaryDirectory() as tmp:
     git(mono, "commit", "-q", "-m", "proj: base")
     git(mono, "update-ref", "refs/remotes/origin/main", "HEAD")
     git(mono, "checkout", "-q", "-b", "session-a")
-    ta = transcript(proj, "work on proj", "Working.")  # 2026-09-23 timestamps: every commit below is inside the window
+    ta = transcript(proj, "work on proj", "Working.")  # 2026-09-23 timestamps; the commits below are dated inside the window
+    win = json.loads(open(ta).read().splitlines()[-1])["timestamp"]  # the last turn: the window closes just after it
     open(os.path.join(proj, "p.txt"), "a").write("a\n")
     git(mono, "add", "proj/p.txt")
-    git(mono, "commit", "-q", "-m", "session-a: proj change")
+    git_at(mono, win, "commit", "-q", "-m", "session-a: proj change")
     open(os.path.join(mono, "sibling.txt"), "w").write("s\n")
     git(mono, "add", "sibling.txt")
-    git(mono, "commit", "-q", "-m", "session-a: sibling change outside proj")
+    git_at(mono, win, "commit", "-q", "-m", "session-a: sibling change outside proj")
     git(mono, "checkout", "-q", "main")
     open(os.path.join(proj, "peer.txt"), "w").write("x\n")
     git(mono, "add", "proj/peer.txt")
-    git(mono, "commit", "-q", "-m", "peer: trunk commit in the window")
+    git_at(mono, win, "commit", "-q", "-m", "peer: trunk commit in the window")
     git(mono, "update-ref", "refs/remotes/origin/main", "HEAD")
     git(mono, "checkout", "-q", "session-a")
     sh(["handoff", "--root", proj, "--transcript", ta, "--sid8", "scp00001"], proj)
@@ -645,15 +814,27 @@ with tempfile.TemporaryDirectory() as tmp:
     d2 = json.load(open(os.path.join(proj, "handoff/drafts/scp00002.json")))
     gb2 = next(b for b in d2["basis"] if b["instrument"] == "git")
     check("scope: on trunk the basis says ANY session in the window", "ANY session" in gb2.get("detail", ""), gb2)
+    # a worktree session's hook roots at the MAIN checkout's project dir (on trunk) while its cwd is the worktree
+    # ROOT: git is read in the worktree, scoped to the same project path there — not trunk's window, not the monorepo
+    mwt = tempfile.mkdtemp()
+    os.rmdir(mwt)
+    git(mono, "worktree", "add", "-q", mwt, "session-a")
+    pl = json.dumps({"session_id": "scp00003-rest", "cwd": mwt, "transcript_path": ta, "hook_event_name": "Stop"})
+    sh(["hook", "stop", "--root", proj], proj, stdin=pl)
+    d3 = json.load(open(os.path.join(proj, "handoff/drafts/scp00003.json")))
+    subj3 = " | ".join(d3["progress"])
+    gb3 = next(b for b in d3["basis"] if b["instrument"] == "git")
+    check("scope: a worktree session's progress is its worktree branch's, read from the main checkout's hook",
+          "session-a: proj change" in subj3 and "peer:" not in subj3 and "session-a" in gb3.get("detail", ""), (d3["progress"], gb3))
+    check("scope: from the worktree root, still only the project path", "sibling" not in subj3
+          and "proj/p.txt" in d3["files_touched"] and not any("sibling" in f for f in d3["files_touched"]), d3["files_touched"])
+    check("scope: the worktree session's branch", d3.get("branch") == "session-a", d3.get("branch"))
+    pl = json.dumps({"session_id": "scp00004-rest", "cwd": mwt, "hook_event_name": "SessionStart"})
+    rc, out, _ = sh(["hook", "session-start", "--root", proj], proj, stdin=pl)
+    check("orient header names the session's checkout, not the hook root", "# orient — proj @ session-a " in out, out.splitlines()[:1])
+    git(mono, "worktree", "remove", "--force", mwt)
 
 # ---------------------------------------------------------------- woosh / sweep / proof — the other three verbs
-
-def git_at(cwd, when, *a):
-    """git with both author and committer dates pinned: the body clock reads `--since`, which is committer time."""
-    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
-    if when:
-        env.update(GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when)
-    return subprocess.run(["git", "-C", cwd] + list(a), capture_output=True, text=True, env=env)
 
 
 def fm_of(path):
@@ -715,9 +896,9 @@ with tempfile.TemporaryDirectory() as tmp:
         with open(os.path.join(bdir, name + ".md"), "w") as f:
             f.write("---\ntitle: {} brief\nstatus: open\ncreated: {}\n{}done_when: >\n  x\n---\n\n{}".format(name, created, extra, body))
 
-    # S1. five briefs committed 60 days ago: plain, global, armed, frontmatter-poked, body-edited
+    # S1. six briefs committed 60 days ago: plain, global, armed, frontmatter-poked, body-edited, hands
     for n, extra in (("stale", ""), ("glob", "global: true\n"), ("chk", "done_check: true\nexpires: 2099-01-01\n"),
-                     ("poked", "topic: a\n"), ("edited", "")):
+                     ("poked", "topic: a\n"), ("edited", ""), ("hand", "hands: true\nexpires: 2020-01-01\n")):
         brief(n, extra)
     brief("expd", "expires: 2020-01-01\n", created=NOW.date().isoformat())  # young, but past its own backstop
     git_at(tmp, OLD, "add", "-A")
@@ -745,6 +926,8 @@ with tempfile.TemporaryDirectory() as tmp:
         check("sweep: {} is due".format(n), "due   handoff/brief/{}.md".format(n) in out, out)
     check("sweep: the expired one says why", "expires 2020-01-01 passed" in out, out)
     check("sweep: global is held, not due", "held  handoff/brief/glob.md" in out and "[global" in out, out)
+    check("sweep: hands is held, not due — idle AND past its own expires",
+          "held  handoff/brief/hand.md" in out and "[hands" in out, out)
     check("sweep: done_check is held, not due", "held  handoff/brief/chk.md" in out and "[done_check" in out, out)
     check("sweep: the edited brief is live", "edited.md" not in out, out)
     check("sweep: dry run does not run done_check", "check handoff" not in out, out)
@@ -754,7 +937,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check("sweep_candidates: the same due set the CLI prints",
           sorted(os.path.basename(f)[:-3] for f, _, _ in c["due"]) == ["expd", "loose", "poked", "stale"] and c["clock_ok"], c)
     check("sweep_candidates: holds carry their reason",
-          sorted((os.path.basename(f)[:-3], h) for f, _, _, h in c["held"]) == [("chk", "done_check"), ("glob", "global")], c["held"])
+          sorted((os.path.basename(f)[:-3], h) for f, _, _, h in c["held"]) == [("chk", "done_check"), ("glob", "global"), ("hand", "hands")], c["held"])
     raw = open(os.path.join(bdir, "stale.md")).read()
     old, new, err = shedmod.flip_text(raw, "declined", "why", "swp00002")
     check("flip_text: pure — new bytes out, the file untouched",
@@ -786,7 +969,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check("sweep --apply: the note says aged out, not judged, and how to reverse",
           "expired-unclaimed" in st and "AGED OUT, not judged" in st and "--flip stale --to open" in st and "sid8 swp00001" in st, st[-300:])
     check("sweep --apply: the rest of the frontmatter survives", fm_of(os.path.join(bdir, "poked.md")).get("topic") == "b")
-    check("sweep --apply: held briefs untouched", all(fm_of(os.path.join(bdir, n + ".md")).get("status") == "open" for n in ("glob", "chk", "edited")))
+    check("sweep --apply: held briefs untouched", all(fm_of(os.path.join(bdir, n + ".md")).get("status") == "open" for n in ("glob", "chk", "edited", "hand")))
 
     rc, out, _ = sh(["sweep", "--root", tmp, "--flip", "stale", "--to", "open", "--note", "picking it up"], tmp)
     check("sweep --flip: reverses a vent", rc == 0 and fm_of(os.path.join(bdir, "stale.md")).get("status") == "open", out)
@@ -1363,15 +1546,54 @@ with tempfile.TemporaryDirectory() as mono:
     check("trunk stand-down: no shed archive written", not [f for f in os.listdir(os.path.join(proj, "handoff/sessions"))
                                                           if f.endswith("__trk00001.json")])
 
-    # 12c. a shed-sourced archive on trunk is NOT a richer record — finalize proceeds
-    shed_rel = "proj/handoff/sessions/2026-09-23T21-00-00Z__trk00002.json"
+    # 12c. a shed-sourced archive on trunk that ends before the last turn is NOT a richer record —
+    # the session went on after it (resumed), so finalize proceeds
+    shed_rel = "proj/handoff/sessions/2026-09-23T20-00-30Z__trk00002.json"
     with open(os.path.join(mono, shed_rel), "w") as f:
-        json.dump({"ended_at": "2026-09-23T21:00:00Z", "source": "shed"}, f)
+        json.dump({"ended_at": "2026-09-23T20:00:30Z", "source": "shed"}, f)
     git(mono, "add", shed_rel)
     git(mono, "commit", "-q", "-m", "a shed archive on trunk")
     git(mono, "update-ref", "refs/remotes/origin/main", "HEAD")
     rc, out, _ = sh(["handoff", "--root", proj, "--transcript", tt, "--sid8", "trk00002", "--finalize"], proj)
     check("trunk stand-down: a shed archive on trunk does not stop finalize", "stood down" not in out and rc == 0, out)
+
+    # 12c'. SessionEnd fired again on a session with no new turns (2026-10-27T23:11Z: 11 archives rewritten in one
+    # second, the git window grown to "now", the declared intent gone): shed's own archive already reaches the last
+    # turn, so finalize stands down and the archive's bytes do not change — on disk and on trunk alike
+    arch = os.path.join(proj, "handoff/sessions/2026-09-23T20-01-00Z__dat00001.json")
+    before = open(arch, "rb").read()
+    open(os.path.join(proj, "later.txt"), "w").write("l\n")
+    git(mono, "add", "proj/later.txt")
+    git(mono, "commit", "-q", "-m", "a peer, days after dat00001 ended")
+    rc, out, _ = sh(["handoff", "--root", proj, "--transcript", tt, "--sid8", "dat00001", "--finalize"], proj)
+    check("re-finalize: shed's own archive covering the last turn stands it down", rc == 0 and "stood down" in out, out)
+    check("re-finalize: the archive is byte-identical", open(arch, "rb").read() == before)
+    shed2_rel = "proj/handoff/sessions/2026-09-23T20-01-00Z__trk00005.json"
+    with open(os.path.join(mono, shed2_rel), "w") as f:
+        json.dump({"ended_at": "2026-09-23T20:01:00Z", "source": "shed"}, f)
+    git(mono, "add", shed2_rel)
+    git(mono, "commit", "-q", "-m", "a shed archive on trunk that covers the last turn")
+    git(mono, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(mono, "rm", "-q", shed2_rel)
+    git(mono, "commit", "-q", "-m", "shared checkout lags trunk")
+    rc, out, _ = sh(["handoff", "--root", proj, "--transcript", tt, "--sid8", "trk00005", "--finalize"], proj)
+    check("re-finalize: a covering shed archive only on trunk stands it down too", "stood down" in out and "origin/main:" in out, out)
+
+    # 12c''. the git window closes at the last turn (plus grace): a commit an hour after it is not progress, one
+    # inside it is (0a6e7822's archive held 31 commits from after it ended, 2026-10-27)
+    open(os.path.join(proj, "w1.txt"), "w").write("1\n")
+    git(mono, "add", "proj/w1.txt")
+    git_at(mono, "2026-09-23T20:00:40Z", "commit", "-q", "-m", "inside the window")
+    open(os.path.join(proj, "w2.txt"), "w").write("2\n")
+    git(mono, "add", "proj/w2.txt")
+    git_at(mono, "2026-09-23T21:30:00Z", "commit", "-q", "-m", "after the window")
+    sh(["handoff", "--root", proj, "--transcript", tt, "--sid8", "win00001"], proj)
+    dw = json.load(open(os.path.join(proj, "handoff/drafts/win00001.json")))
+    sw = " | ".join(dw["progress"])
+    check("window: a commit inside the session is progress", "inside the window" in sw, dw["progress"])
+    check("window: a commit after the last turn + grace is not", "after the window" not in sw
+          and "days after dat00001" not in sw, dw["progress"])
+    os.remove(os.path.join(proj, "handoff/drafts/win00001.json"))  # 12d counts the drafts left here
 
     # 12d. orient shares the predicate: a draft whose richer archive is only on trunk is not advertised
     rich3_rel = "proj/handoff/sessions/2026-09-23T21-00-00Z__trk00003.json"
@@ -1386,11 +1608,205 @@ with tempfile.TemporaryDirectory() as mono:
     for s in ("trk00003", "trk00004"):  # trk00004 has no archive anywhere: the in-test control
         json.dump({"sid8": s, "draft": True, "started_at": "2026-09-23T20:00:00Z", "tldr": "A draft."},
                   open(os.path.join(proj, "handoff/drafts/{}.json".format(s)), "w"))
+    roster("obs00001")
     rc, out, _ = sh(["orient", "--root", proj, "--sid8", "obs00001", "--max-lines", "0"], proj)
     check("trunk stand-down: orient hides a draft only trunk's archive supersedes",
-          "Unfinalized draft from trk00003" not in out and rc == 0, out)
-    check("trunk stand-down: orient still shows a draft nothing supersedes",
-          "Unfinalized draft from trk00004" in out, out)
+          rc == 0 and "1 already archived by /handoff, hidden" in out and "1 from sessions no longer live" in out, out)
+    rc, out, _ = sh(["drafts", "--root", proj, "--sid8", "obs00001"], proj)
+    check("trunk stand-down: drafts still lists a draft nothing supersedes",
+          "trk00004 (started" in out and "trk00003" not in out, out)
+
+# 13. The ceiling is a contract: with every budget full the page still fits under 40 and no section is
+#     cut — working now (4 declared named of 12), the last session as a pointer line, the record this
+#     session continues (4 of 10 threads, 4 of 10 watch-outs — D8's worst case is a continuation that is
+#     not the newest record), 8 briefs, 4 commits, the counts line last. Before (232 orients to 2026-10-10 on the real tree):
+#     median 39, max 40, the briefs cut on every one (orient_rebuild_preplanning_2026-10 §2.2).
+with tempfile.TemporaryDirectory() as tmp:
+    fresh_repo(tmp)
+    os.makedirs(os.path.join(tmp, "handoff/sessions"))
+    os.makedirs(os.path.join(tmp, "handoff/drafts"))
+    bdir = os.path.join(tmp, "handoff/brief")
+    os.makedirs(bdir)
+    arch = {"sid8": "full0001", "draft": False, "source": "skill", "ended_at": "2026-01-01T00:00:00Z",
+            "human_first": "make it fit", "human_last": "thanks", "tldr": "Fitted.",
+            "intent": {"statement": "fit the page", "declared_at": "2026-01-01T00:00:00Z"},
+            "open_threads": [{"thread": "t%d" % i, "next_step": "n%d" % i} for i in range(10)],
+            "watch_outs": ["w%d" % i for i in range(10)], "branch": "feat-fit"}
+    json.dump(arch, open(os.path.join(tmp, "handoff/sessions/2026-01-01T00-00-00Z__full0001.json"), "w"))
+    newer = {"sid8": "newr0001", "draft": False, "source": "skill", "ended_at": "2026-01-01T12:00:00Z",
+             "tldr": "Unrelated.", "branch": "other", "open_threads": [{"thread": "u%d" % i, "next_step": "v"} for i in range(10)]}
+    json.dump(newer, open(os.path.join(tmp, "handoff/sessions/2026-01-01T12-00-00Z__newr0001.json"), "w"))
+    live = ["live%04d" % i for i in range(12)]
+    for s in live:
+        json.dump({"sid8": s, "draft": True, "started_at": "2026-01-02T00:00:00Z", "session_topic": "topic " + s,
+                   "tldr": "Confirmed, thanks.", "intent": {"statement": "work on " + s}},
+                  open(os.path.join(tmp, "handoff/drafts/%s.json" % s), "w"))
+    for i in range(10):
+        s = "gone%04d" % i
+        json.dump({"sid8": s, "draft": True, "started_at": "2026-01-02T00:00:00Z", "tldr": "Gone."},
+                  open(os.path.join(tmp, "handoff/drafts/%s.json" % s), "w"))
+    json.dump({"sid8": "full0001", "draft": True, "started_at": "2025-12-31T00:00:00Z", "tldr": "Old."},
+              open(os.path.join(tmp, "handoff/drafts/full0001.json"), "w"))  # the archive above supersedes it
+    roster(*live)
+    for i in range(20):
+        open(os.path.join(bdir, "b%02d.md" % i), "w").write(
+            "---\ntitle: Brief %02d\nstatus: open\ncreated: 2026-09-%02d\ndone_when: x\n---\nbody\n" % (i, 1 + i))
+        with open(os.path.join(tmp, "a.txt"), "a") as f:
+            f.write("line %d\n" % i)
+        git(tmp, "commit", "-q", "-am", "commit %d" % i)
+    git(tmp, "checkout", "-q", "-b", "feat-fit")  # this session picks full0001's branch back up
+    payload = json.dumps({"session_id": "me000001-rest", "cwd": tmp, "hook_event_name": "SessionStart"})
+    rc, out, _ = sh(["hook", "session-start", "--declare-hint"], tmp, stdin=payload)
+    lines = out.rstrip("\n").splitlines()
+    check("contract: every budget full still fits under the ceiling, nothing cut",
+          rc == 0 and len(lines) <= 40 and "hidden by the ceiling" not in out, (len(lines), out))
+    check("contract: working now names 4 declared live peers and counts the rest",
+          "Working now: 12 other live sessions with a draft, 12 declared (8 more" in out and out.count("declared: work on ") == 4, out)
+    check("contract: the last session is budgeted and names its archive",
+          "open threads (4 of 10):" in out and "watch outs (4 of 10):" in out and "- t3 -> n3" in out and "- t4 -> n4" not in out
+          and "- w3" in out and "- w4" not in out and "handoff/sessions/2026-01-01T00-00-00Z__full0001.json" in out
+          and "Continuing (same branch feat-fit): full0001" in out, out)
+    check("contract: beside a continuation the newer record is a bare pointer line",
+          "Last session: newr0001" in out and "handoff/sessions/2026-01-01T12-00-00Z__newr0001.json" in out
+          and "Unrelated." not in out and "- u0 ->" not in out
+          and out.index("Last session: newr0001") < out.index("Continuing ("), out)
+    check("contract: all 8 briefs survive, and stand before the commits",
+          out.count("handoff/brief/") == 8 and out.index("Open briefs") < out.index("Commits since then:"), out)
+    commits = [l for l in lines if re.match(r"^  [0-9a-f]{7,} commit \d+$", l)]
+    check("contract: commits since are budgeted, newest first", len(commits) == 4 and commits[0].endswith(" commit 19"), commits)
+    check("contract: the counts line is last",
+          lines[-1].startswith("Drafts: 10 from sessions no longer live — finalize jobs; 1 already archived by /handoff, hidden — python3 ")
+          and lines[-1].endswith(" drafts lists them"), lines[-1])
+    rc, out, _ = sh(["drafts", "--root", tmp, "--sid8", "me000001", "--gone"], tmp)
+    check("drafts --gone lists the finalize jobs", rc == 0 and out.count("gone0") == 10 and "live0" not in out and "Gone." in out, out)
+    rc, out, _ = sh(["drafts", "--root", tmp, "--sid8", "me000001", "--live"], tmp)
+    check("drafts --live labels by the human's words, not the model's last sentence",
+          out.count("topic live") == 12 and "Confirmed, thanks." not in out and out.count("declared: work on") == 12, out)
+    roster()
+    rc, out, _ = sh(["orient", "--root", tmp, "--sid8", "me000001", "--max-lines", "0"], tmp)
+    check("contract: an unread roster calls nothing gone and nothing live",
+          "no longer live" not in out and "Working now" not in out and "22 unsorted (harness roster unread)" in out, out)
+
+# ---------------------------------------------------------------- typed falsifiers (sweep --read-falsifiers)
+
+with tempfile.TemporaryDirectory() as tmp:
+    fresh_repo(tmp)
+    bdir = os.path.join(tmp, "handoff", "brief")
+    os.makedirs(bdir)
+    fdir = os.path.join(tmp, "handoff", "falsifiers")
+
+    def fbrief(name, cmd, due="2020-01-01"):
+        with open(os.path.join(bdir, name + ".md"), "w") as f:
+            f.write("---\ntitle: {n}\nstatus: open\ncreated: 2019-12-01\ndone_when: x\nfalsifier: {n} is wrong\n"
+                    "falsifier_cmd: {c}\nfalsifier_due: {d}\n---\n\nbody\n".format(n=name, c=cmd, d=due))
+
+    def frecs():
+        out = []
+        for p in (sorted(os.listdir(fdir)) if os.path.isdir(fdir) else []):
+            r = json.load(open(os.path.join(fdir, p)))
+            out.append((r["brief"].split("/")[-1][:-3], r))
+        return out
+
+    fbrief("fires", "echo FIRED")
+    fbrief("holds", "echo working; echo HELD")
+    fbrief("crash", "python3 -c 'raise SystemExit(1)'")
+    fbrief("token", "echo maybe")
+    fbrief("badrc", "echo HELD; exit 3")
+    fbrief("later", "echo FIRED", due="2099-01-01")
+    git_at(tmp, "2019-12-01T00:00:00+0000", "add", "-A")
+    git_at(tmp, "2019-12-01T00:00:00+0000", "commit", "-q", "-m",
+           "state falsifiers\n\nCo-Authored-By: Claude Test 9 <noreply@anthropic.com>")
+    fbrief("loose", "echo HELD")  # never committed: no provable pre-statement
+
+    rc, out, _ = sh(["sweep", "--root", tmp, "--read-falsifiers", "--sid8", "fals0001"], tmp)
+    recs = dict(frecs())
+    check("falsifier: sweep rc0", rc == 0, out)
+    check("falsifier: a printed FIRED reads FIRED", recs.get("fires", {}).get("verdict") == "FIRED", recs.get("fires"))
+    check("falsifier: HELD on the LAST line reads HELD", recs.get("holds", {}).get("verdict") == "HELD", recs.get("holds"))
+    check("falsifier: a crash (rc 1) is NO-READ, never HELD", recs.get("crash", {}).get("verdict") == "NO-READ", recs.get("crash"))
+    check("falsifier: another token is NO-READ", recs.get("token", {}).get("verdict") == "NO-READ", recs.get("token"))
+    check("falsifier: HELD with a nonzero rc is NO-READ", recs.get("badrc", {}).get("verdict") == "NO-READ", recs.get("badrc"))
+    check("falsifier: not yet due is not read", "later" not in recs and "wait  handoff/brief/later.md" in out, out)
+    check("falsifier: uncommitted is not read", "loose" not in recs and "not committed" in out, out)
+    r = recs.get("fires", {})
+    check("falsifier: provenance from git — model, sha, stated before due",
+          r.get("stated_model") == "Claude Test 9" and len(r.get("stated_sha") or "") == 40 and r.get("stated_before_due") is True
+          and r.get("reader_sid8") == "fals0001", r)
+
+    time.sleep(1.1)  # record names are second-stamped
+    sh(["sweep", "--root", tmp, "--read-falsifiers", "--sid8", "fals0001"], tmp)
+    n2 = [n for n, _ in frecs()]
+    check("falsifier: FIRED/HELD close the statement; NO-READ is read again",
+          n2.count("fires") == 1 and n2.count("holds") == 1 and n2.count("crash") == 2, n2)
+
+    fbrief("fires", "echo HELD")  # a dirty edit must not change what is judged
+    time.sleep(1.1)
+    sh(["sweep", "--root", tmp, "--read-falsifiers", "--sid8", "fals0001"], tmp)
+    n3 = [n for n, _ in frecs()]
+    check("falsifier: an uncommitted edit is not a new statement", n3.count("fires") == 1, n3)
+
+    # review #450: an UNCLOSED statement whose due date is pulled earlier by a dirty edit must not be read
+    txt = open(os.path.join(bdir, "later.md")).read().replace("falsifier_due: 2099-01-01", "falsifier_due: 2020-01-01")
+    open(os.path.join(bdir, "later.md"), "w").write(txt)
+    time.sleep(1.1)
+    rc, out, _ = sh(["sweep", "--root", tmp, "--read-falsifiers", "--sid8", "fals0001"], tmp)
+    check("falsifier: a dirty due-date edit does not trigger an early read",
+          "later" not in [n for n, _ in frecs()] and "wait  handoff/brief/later.md  — due 2099-01-01" in out, out)
+
+    sys.path.insert(0, HERE)
+    import shed as _shedmod
+    v, rc_t, _ = _shedmod.read_falsifier("sleep 5; echo FIRED", tmp, timeout=1)
+    check("falsifier: a timeout is NO-READ (rc 124)", v == "NO-READ" and rc_t == 124, (v, rc_t))
+
+# ---------------------------------------------------------------- concurrent writers
+# The handoff/ many-writers probe (2026-11-24): every writer of a record shared one temp name and a
+# flip took no lock, so 8 processes flipping one brief lost 20-30 flips a run and raised 400+ errors.
+# These fail on the commit before.
+CONC_WORKER = r'''
+import json, os, sys, time
+sys.path.insert(0, sys.argv[1])
+import shed
+bp, w, n, go = sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+while not os.path.exists(go):
+    time.sleep(0.001)
+made = errs = 0
+for i in range(n):
+    to = "declined" if (w + i) % 2 else "open"
+    try:
+        old, err = shed.flip_brief(bp, to, "w{}-{}".format(w, i))
+        if err:
+            errs += 1
+        elif old != to:
+            made += 1
+    except (OSError, ValueError):
+        errs += 1
+    try:
+        shed.write_json(os.path.join(os.path.dirname(bp), "rec.json"), {"w": w, "i": i, "pad": "x" * 4000})
+    except OSError:
+        errs += 1
+print(json.dumps({"made": made, "errs": errs}))
+'''
+with tempfile.TemporaryDirectory() as tmp:
+    bdir = os.path.join(tmp, "handoff", "brief")
+    os.makedirs(bdir)
+    bp = os.path.join(bdir, "hot.md")
+    open(bp, "w").write("---\nstatus: open\ntopic: t\n---\n\n# hot\n")
+    go = os.path.join(tmp, "go")
+    procs = [subprocess.Popen([PY, "-c", CONC_WORKER, HERE, bp, str(w), "60", go], stdout=subprocess.PIPE, text=True)
+             for w in range(8)]
+    time.sleep(1.0)
+    open(go, "w").close()
+    outs = [json.loads(p.communicate()[0] or '{"made": 0, "errs": -1}') for p in procs]
+    made, errs = sum(o["made"] for o in outs), sum(o["errs"] for o in outs)
+    text = open(bp).read()
+    noted = sum(1 for l in text.splitlines() if l.startswith("_Lifecycle ("))
+    check("concurrent: 8 writers raise no error flipping one brief and rewriting one record", errs == 0, outs)
+    check("concurrent: every flip that changed the status left its lifecycle note", noted == made, (made, noted))
+    check("concurrent: the brief and the record still parse",
+          shedmod.parse_frontmatter(text)[0].get("status") in ("open", "declined")
+          and isinstance(shedmod.load_json(os.path.join(bdir, "rec.json")), dict))
+    left = sorted(set(os.listdir(bdir)) - {"hot.md", "rec.json", ".shed.lock"})
+    check("concurrent: no temp file is left behind", not left, left)
 
 print("\n{} checks, {} failed".format(N[0], len(FAILS)))
 sys.exit(1 if FAILS else 0)
