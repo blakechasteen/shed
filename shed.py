@@ -1403,8 +1403,10 @@ def discharge_intent(rec, root, run=True):
     if verdict == "UNARMED":
         thread["next_step"] = "declared, never armed: confirm by hand, or re-declare with --cmd so a handoff can read it back"
     elif verdict == "UNREAD":
+        # Read by a LATER session: `declare --check` reads only the caller's own declaration, so the step
+        # names the command this thread carries. No skill is named: a repo without one reads this too.
         thread["next_step"] = ("armed, not read back: the SessionEnd hook runs no declared command; "
-                               "run done_when in a session, or `shed.py declare --check` before the next /handoff")
+                               "run this thread's done_when in a session to read it back")
     elif verdict == "ERROR":
         thread["next_step"] = "done_when could not run (rc {}): fix the command or its scope, then re-run it".format(rc)
         thread["blockers"] = "instrument silent — not a verdict"

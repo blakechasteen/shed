@@ -744,7 +744,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check("hook session-end runs no declared command", rc == 0 and not os.path.exists(os.path.join(fresh, "hook_ran.txt")), out + err)
     check("hook session-end: an armed intent is UNREAD, an authored thread carrying its done_when",
           len(th) == 1 and th[0]["intent_verdict"] == "UNREAD" and th[0]["done_when"]["cmd"] == "touch hook_ran.txt"
-          and "declare --check" in th[0]["next_step"], th)
+          and "this thread's done_when" in th[0]["next_step"] and "/handoff" not in th[0]["next_step"], th)
     check("hook session-end: an UNREAD archive is record.json's shape", bool(a) and shedmod.check_shape(a, shedmod.schema("record")) == [],
           shedmod.check_shape(a, shedmod.schema("record")) if a else "no archive")
     sh(["declare", "the typed finalize still reads back", "--root", fresh, "--sid8", "dcl00007", "--cmd", "touch typed_ran.txt",
